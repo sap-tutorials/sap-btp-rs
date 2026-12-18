@@ -188,22 +188,23 @@ jobs:
           PKG="${{ inputs.package }}"
           PKG_DIR="npm/${PKG}"
 
-          PUBLISH_ARGS=(--access public)
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            PUBLISH_ARGS+=(--dry-run)
-          else
-            PUBLISH_ARGS+=(--provenance)
-          fi
-
           for platform_dir in "${PKG_DIR}"/platforms/*/; do
             suffix="$(basename "$platform_dir")"
             echo "::group::npm publish @sap-tutorials/${PKG}-${suffix}"
-            npm publish "${PUBLISH_ARGS[@]}" "$platform_dir"
+            if [ "${{ inputs.dry_run }}" = "true" ]; then
+              (cd "$platform_dir" && npm pack --dry-run)
+            else
+              (cd "$platform_dir" && npm publish --access public --provenance)
+            fi
             echo "::endgroup::"
           done
 
           echo "::group::npm publish @sap-tutorials/${PKG}"
-          npm publish "${PUBLISH_ARGS[@]}" "${PKG_DIR}"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            (cd "${PKG_DIR}" && npm pack --dry-run)
+          else
+            (cd "${PKG_DIR}" && npm publish --access public --provenance)
+          fi
           echo "::endgroup::"
 
       - name: Create GitHub Release with standalone binaries

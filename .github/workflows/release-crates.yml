@@ -139,7 +139,22 @@ jobs:
               continue
             fi
 
-            cargo publish --allow-dirty -p "$crate"
+            # Retry cleanly if crates.io returns 429 (new-crate burst limit: 5 new crates / 10 min)
+            for attempt in 1 2 3; do
+              OUT_FILE="$(mktemp)"
+              if cargo publish --allow-dirty -p "$crate" 2>&1 | tee "$OUT_FILE"; then
+                rm -f "$OUT_FILE"
+                break
+              fi
+              if grep -qiE "429 Too Many Requests|too many new crates" "$OUT_FILE"; then
+                rm -f "$OUT_FILE"
+                echo "::warning::crates.io new-crate rate limit reached for $crate (attempt $attempt/3) — sleeping 630s before retrying..."
+                sleep 630
+              else
+                rm -f "$OUT_FILE"
+                exit 1
+              fi
+            done
 
             # Wait for crates.io index propagation before publishing dependent crates
             if [ "$crate" != "sap-cap-guardrails" ]; then

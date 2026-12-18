@@ -18,5 +18,11 @@
   ],
   "publishConfig": {
     "access": "public"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sap-tutorials/sap-btp-rs.git",
+    "directory": "npm/cap-native/platforms/linux-x64-musl"
+  },
+  "homepage": "https://github.com/sap-tutorials/sap-btp-rs"
 }

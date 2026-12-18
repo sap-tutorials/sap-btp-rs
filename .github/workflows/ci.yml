@@ -68,3 +68,28 @@ jobs:
             echo "::error::Expected statically linked musl binary, got: $INFO"
             exit 1
           fi
+
+  cap-native-napi:
+    name: Build & Test @sap-tutorials/cap-native (N-API)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cap-native
+
+      - name: Build release N-API addon
+        run: |
+          cargo build --release -p sap-cap-native
+          cp target/release/libsap_cap_native.so npm/cap-native/cap-native.node
+          ls -lh npm/cap-native/cap-native.node
+
+      - name: Run Node.js N-API integration tests & micro-benchmark
+        run: node npm/cap-native/test/cap-native.test.mjs

@@ -5,8 +5,8 @@ const path = require('node:path');
 
 const PLATFORM_PACKAGES = {
   'linux-x64': [
-    '@sap-tutorials/cap-native-linux-x64-musl',
     '@sap-tutorials/cap-native-linux-x64-gnu',
+    '@sap-tutorials/cap-native-linux-x64-musl',
   ],
   'linux-arm64': ['@sap-tutorials/cap-native-linux-arm64-musl'],
   'win32-x64': ['@sap-tutorials/cap-native-win32-x64-msvc'],
@@ -56,8 +56,9 @@ function loadNativeAddon() {
   throw new Error(
     `[@sap-tutorials/cap-native] Native '.node' addon is not built or installed for platform '${key}'.\n` +
       `Attempted locations:\n  - ${attempted.join('\n  - ')}${details}\n\n` +
-      `To build locally from the sap-btp-rs workspace, compile the N-API addon for 'sap-cap-guardrails' ` +
-      `and either place 'cap-native.node' in '${__dirname}' or set SAP_CAP_NATIVE_ADDON=/path/to/cap-native.node.`
+      `To build locally from the sap-btp-rs workspace:\n` +
+      `  cargo build --release -p sap-cap-native\n` +
+      `and set SAP_CAP_NATIVE_ADDON=/path/to/cap-native.node (or copy it to '${__dirname}').`
   );
 }
 
@@ -65,7 +66,10 @@ const nativeBinding = loadNativeAddon();
 
 module.exports = {
   checkMemoryGuardrails: nativeBinding.checkMemoryGuardrails,
+  sanitizeMemoryText: nativeBinding.sanitizeMemoryText,
+  computeMemoryHash: nativeBinding.computeMemoryHash,
   jaccardSimilarity: nativeBinding.jaccardSimilarity,
+  isMemoryDuplicate: nativeBinding.isMemoryDuplicate,
   validateSelectSql: nativeBinding.validateSelectSql,
   validateReadonlySparql: nativeBinding.validateReadonlySparql,
 };

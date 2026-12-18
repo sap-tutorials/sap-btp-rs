@@ -1,0 +1,27 @@
+[package]
+name = "sap-cap-native"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Node.js N-API (napi-rs) native addon exposing sap-cap-guardrails (memory/prompt guardrails, sqlparser SELECT-only SQL AST guard, spargebra SPARQL 1.1 guard) to SAP CAP Node.js applications"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Note: `#[napi]` proc-macros expand to FFI `extern "C"` glue, so `unsafe_code` cannot be
+# forbidden on the FFI wrapper crate itself. Zero hand-written `unsafe` is permitted here;
+# all guardrail logic lives in `#![forbid(unsafe_code)]` `sap-cap-guardrails`.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+napi.workspace = true
+napi-derive.workspace = true
+sap-cap-guardrails.workspace = true
+
+[build-dependencies]
+napi-build.workspace = true

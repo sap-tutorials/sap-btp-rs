@@ -1,0 +1,11 @@
+{
+  "name": "@sap-tutorials/cap-native-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt darwin-arm64 N-API addon for @sap-tutorials/cap-native",
+  "license": "Apache-2.0",
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "main": "./cap-native.node",
+  "files": ["cap-native.node"],
+  "publishConfig": { "access": "public" }
+}

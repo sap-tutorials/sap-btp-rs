@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Stage prebuilt Rust binaries into npm platform packages and sync semver versions.
+ * Stage prebuilt Rust binaries / N-API addons into npm platform packages and sync semver versions.
  *
  * Designed for `.github/workflows/release-npm-binaries.yml` and local dry-run staging:
  *
@@ -19,24 +19,43 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const NPM_ROOT = path.resolve(__dirname, '..');
 
-const SUPPORTED_PACKAGES = {
-  'approuter-rs': {
-    binBase: 'sap-approuter-rs',
-    scope: '@sap-tutorials',
-  },
-  'cap-edge-rs': {
-    binBase: 'sap-cap-edge-rs',
-    scope: '@sap-tutorials',
-  },
-};
-
-const PLATFORMS = [
+const BIN_PLATFORMS = [
   { suffix: 'linux-x64-musl', target: 'x86_64-unknown-linux-musl', ext: '' },
   { suffix: 'linux-arm64-musl', target: 'aarch64-unknown-linux-musl', ext: '' },
   { suffix: 'win32-x64-msvc', target: 'x86_64-pc-windows-msvc', ext: '.exe' },
   { suffix: 'darwin-arm64', target: 'aarch64-apple-darwin', ext: '' },
   { suffix: 'darwin-x64', target: 'x86_64-apple-darwin', ext: '' },
 ];
+
+const NAPI_PLATFORMS = [
+  { suffix: 'linux-x64-gnu', target: 'x86_64-unknown-linux-gnu', ext: '.node' },
+  { suffix: 'linux-x64-musl', target: 'x86_64-unknown-linux-musl', ext: '.node' },
+  { suffix: 'linux-arm64-musl', target: 'aarch64-unknown-linux-musl', ext: '.node' },
+  { suffix: 'win32-x64-msvc', target: 'x86_64-pc-windows-msvc', ext: '.node' },
+  { suffix: 'darwin-arm64', target: 'aarch64-apple-darwin', ext: '.node' },
+  { suffix: 'darwin-x64', target: 'x86_64-apple-darwin', ext: '.node' },
+];
+
+const SUPPORTED_PACKAGES = {
+  'approuter-rs': {
+    kind: 'bin',
+    binBase: 'sap-approuter-rs',
+    scope: '@sap-tutorials',
+    platforms: BIN_PLATFORMS,
+  },
+  'cap-edge-rs': {
+    kind: 'bin',
+    binBase: 'sap-cap-edge-rs',
+    scope: '@sap-tutorials',
+    platforms: BIN_PLATFORMS,
+  },
+  'cap-native': {
+    kind: 'napi',
+    binBase: 'cap-native',
+    scope: '@sap-tutorials',
+    platforms: NAPI_PLATFORMS,
+  },
+};
 
 function parseArgs(argv) {
   const args = {};
@@ -114,7 +133,7 @@ function main() {
     process.exit(1);
   }
 
-  const { binBase, scope } = SUPPORTED_PACKAGES[pkgName];
+  const { kind, binBase, scope, platforms } = SUPPORTED_PACKAGES[pkgName];
   const pkgRoot = path.join(NPM_ROOT, pkgName);
   const checksumLines = [];
 
@@ -122,7 +141,7 @@ function main() {
     fs.mkdirSync(releaseAssetsDir, { recursive: true });
   }
 
-  for (const platform of PLATFORMS) {
+  for (const platform of platforms) {
     const platformDir = path.join(pkgRoot, 'platforms', platform.suffix);
     const platformPkgJsonPath = path.join(platformDir, 'package.json');
 
@@ -136,11 +155,13 @@ function main() {
 
     if (!syncOnly) {
       const srcBin = resolveArtifactBinary(artifactsDir, pkgName, binBase, platform);
-      const dstBinDir = path.join(platformDir, 'bin');
-      const dstBin = path.join(dstBinDir, `${binBase}${platform.ext}`);
-      fs.mkdirSync(dstBinDir, { recursive: true });
+      const dstBin =
+        kind === 'napi'
+          ? path.join(platformDir, `${binBase}.node`)
+          : path.join(platformDir, 'bin', `${binBase}${platform.ext}`);
+      fs.mkdirSync(path.dirname(dstBin), { recursive: true });
       fs.copyFileSync(srcBin, dstBin);
-      if (!platform.ext) {
+      if (kind === 'bin' && !platform.ext) {
         fs.chmodSync(dstBin, 0o755);
       }
 

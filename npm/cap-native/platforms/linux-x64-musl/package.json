@@ -3,10 +3,20 @@
   "version": "0.1.0",
   "description": "Prebuilt linux-x64-musl N-API addon for @sap-tutorials/cap-native",
   "license": "Apache-2.0",
-  "os": ["linux"],
-  "cpu": ["x64"],
-  "libc": ["musl"],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "musl"
+  ],
   "main": "./cap-native.node",
-  "files": ["cap-native.node"],
-  "publishConfig": { "access": "public" }
+  "files": [
+    "cap-native.node"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

@@ -3,10 +3,20 @@
   "version": "0.1.0",
   "description": "Prebuilt linux-x64-gnu N-API addon for @sap-tutorials/cap-native (Cloud Foundry cflinuxfs4/cflinuxfs5)",
   "license": "Apache-2.0",
-  "os": ["linux"],
-  "cpu": ["x64"],
-  "libc": ["glibc"],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
   "main": "./cap-native.node",
-  "files": ["cap-native.node"],
-  "publishConfig": { "access": "public" }
+  "files": [
+    "cap-native.node"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

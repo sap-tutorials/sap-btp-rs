@@ -52,8 +52,8 @@ jobs:
             {"target":"x86_64-unknown-linux-musl","zig_target":"x86_64-unknown-linux-musl","os":"ubuntu-latest","npm_suffix":"linux-x64-musl","cdylib":"libsap_cap_native.so","ext":".node","use_zigbuild":true,"rustflags":"-C target-feature=-crt-static"},
             {"target":"aarch64-unknown-linux-musl","zig_target":"aarch64-unknown-linux-musl","os":"ubuntu-latest","npm_suffix":"linux-arm64-musl","cdylib":"libsap_cap_native.so","ext":".node","use_zigbuild":true,"rustflags":"-C target-feature=-crt-static"},
             {"target":"x86_64-pc-windows-msvc","zig_target":"x86_64-pc-windows-msvc","os":"windows-latest","npm_suffix":"win32-x64-msvc","cdylib":"sap_cap_native.dll","ext":".node","use_zigbuild":false,"rustflags":""},
-            {"target":"aarch64-apple-darwin","zig_target":"aarch64-apple-darwin","os":"macos-14","npm_suffix":"darwin-arm64","cdylib":"libsap_cap_native.dylib","ext":".node","use_zigbuild":false,"rustflags":""},
-            {"target":"x86_64-apple-darwin","zig_target":"x86_64-apple-darwin","os":"macos-14","npm_suffix":"darwin-x64","cdylib":"libsap_cap_native.dylib","ext":".node","use_zigbuild":false,"rustflags":""}
+            {"target":"aarch64-apple-darwin","zig_target":"aarch64-apple-darwin","os":"macos-latest","npm_suffix":"darwin-arm64","cdylib":"libsap_cap_native.dylib","ext":".node","use_zigbuild":false,"rustflags":""},
+            {"target":"x86_64-apple-darwin","zig_target":"x86_64-apple-darwin","os":"macos-latest","npm_suffix":"darwin-x64","cdylib":"libsap_cap_native.dylib","ext":".node","use_zigbuild":false,"rustflags":""}
           ]}
           JSON
           else
@@ -62,8 +62,8 @@ jobs:
             {"target":"x86_64-unknown-linux-musl","zig_target":"x86_64-unknown-linux-musl","os":"ubuntu-latest","npm_suffix":"linux-x64-musl","cdylib":"","ext":"","use_zigbuild":true,"rustflags":""},
             {"target":"aarch64-unknown-linux-musl","zig_target":"aarch64-unknown-linux-musl","os":"ubuntu-latest","npm_suffix":"linux-arm64-musl","cdylib":"","ext":"","use_zigbuild":true,"rustflags":""},
             {"target":"x86_64-pc-windows-msvc","zig_target":"x86_64-pc-windows-msvc","os":"windows-latest","npm_suffix":"win32-x64-msvc","cdylib":"","ext":".exe","use_zigbuild":false,"rustflags":""},
-            {"target":"aarch64-apple-darwin","zig_target":"aarch64-apple-darwin","os":"macos-14","npm_suffix":"darwin-arm64","cdylib":"","ext":"","use_zigbuild":false,"rustflags":""},
-            {"target":"x86_64-apple-darwin","zig_target":"x86_64-apple-darwin","os":"macos-14","npm_suffix":"darwin-x64","cdylib":"","ext":"","use_zigbuild":false,"rustflags":""}
+            {"target":"aarch64-apple-darwin","zig_target":"aarch64-apple-darwin","os":"macos-latest","npm_suffix":"darwin-arm64","cdylib":"","ext":"","use_zigbuild":false,"rustflags":""},
+            {"target":"x86_64-apple-darwin","zig_target":"x86_64-apple-darwin","os":"macos-latest","npm_suffix":"darwin-x64","cdylib":"","ext":"","use_zigbuild":false,"rustflags":""}
           ]}
           JSON
           fi

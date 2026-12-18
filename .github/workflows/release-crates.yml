@@ -101,30 +101,9 @@ jobs:
       - name: Validate crate packaging (dry run)
         if: ${{ inputs.dry_run }}
         run: |
-          CRATES=(
-            sap-btp-env
-            sap-btp-oauth
-            sap-btp-credstore
-            sap-btp-xssec
-            sap-btp-destination
-            sap-btp-connectivity
-            sap-btp-observability
-            sap-btp-services
-            sap-hdbhelper-pool
-            sap-img-cdn
-            sap-xs-router
-            sap-cap-edge
-            sap-cap-guardrails
-          )
-          for crate in "${CRATES[@]}"; do
-            echo "::group::Packaging $crate"
-            if [ "$crate" = "sap-btp-env" ]; then
-              cargo publish --dry-run --allow-dirty -p "$crate"
-            else
-              cargo package --no-verify --allow-dirty -p "$crate"
-            fi
-            echo "::endgroup::"
-          done
+          # Cargo 1.90+ supports workspace-wide dry-run publishing, resolving unpublished
+          # sibling workspace crates locally in topological order (skipping publish = false members).
+          cargo publish --workspace --dry-run --allow-dirty
 
       - name: Publish crates in dependency order
         if: ${{ !inputs.dry_run }}

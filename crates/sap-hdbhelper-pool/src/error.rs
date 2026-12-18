@@ -9,9 +9,9 @@ pub enum HanaPoolError {
     #[error("failed to resolve HANA binding from BTP environment: {0}")]
     Env(#[from] sap_btp_env::EnvError),
 
-    /// Underlying `hdbconnect_async` SAP HANA driver error.
+    /// Underlying `sap-hdbhelper-rs` / HANA driver error.
     #[error("HANA driver error: {0}")]
-    Hdb(#[from] hdbconnect_async::HdbError),
+    Hdb(#[from] hdbhelper::HdbHelperError),
 
     /// Failed to construct the `deadpool` pool.
     #[error("failed to build HANA connection pool: {0}")]
@@ -19,7 +19,7 @@ pub enum HanaPoolError {
 
     /// Failed to check out a connection from the pool (timeout, closed, or backend failure).
     #[error("failed to acquire pooled HANA connection: {0}")]
-    Pool(#[from] deadpool::managed::PoolError<hdbconnect_async::HdbError>),
+    Pool(#[from] deadpool::managed::PoolError<hdbhelper::HdbHelperError>),
 
     /// Invalid pool or connection configuration.
     #[error("invalid HANA pool configuration: {0}")]

@@ -168,23 +168,28 @@ impl HanaBlobStore {
             None => String::new(),
         };
 
-        // Query 1: Parameterized metadata read (no LOB locator open on this statement).
-        let meta_sql = format!(
-            "SELECT TOP 1 {q_hash}, {q_mime} FROM {q_table} WHERE {q_key} = ?{order_clause}"
+        if key.contains('\0') {
+            return Err(CapEdgeError::InvalidSqlIdentifier {
+                kind: "key",
+                value: key.to_string(),
+            });
+        }
+        let escaped_key = key.replace('\'', "''");
+
+        // Single-roundtrip fetch: retrieves contentHash, mimeType, and the gzipped BLOB in ONE
+        // HANA network roundtrip (1 roundtrip vs. 4 for prepare+execute x2). Combined with the
+        // 2 MiB LOB read length configured by `sap-hdbhelper-pool`, cold BLOB misses transfer in
+        // a single packet without separate metadata/LOB queries.
+        let sql = format!(
+            "SELECT TOP 1 {q_hash}, {q_mime}, {q_blob} FROM {q_table} WHERE {q_key} = '{escaped_key}'{order_clause}"
         );
-        let mut meta_stmt = conn
+        let mut rs = conn
             .connection()
-            .prepare(&meta_sql)
+            .query(&sql)
             .await
-            .map_err(|e| CapEdgeError::Database(e.to_string()))?;
-        let mut meta_rs = meta_stmt
-            .execute(&(key,))
-            .await
-            .map_err(|e| CapEdgeError::Database(e.to_string()))?
-            .into_result_set()
             .map_err(|e| CapEdgeError::Database(e.to_string()))?;
 
-        let Some(meta_row) = meta_rs
+        let Some(row) = rs
             .next_row()
             .await
             .map_err(|e| CapEdgeError::Database(e.to_string()))?
@@ -192,41 +197,8 @@ impl HanaBlobStore {
             return Ok(None);
         };
 
-        let (content_hash, mime_type) = extract_metadata_row(meta_row).await?;
-        drop(meta_rs);
-        drop(meta_stmt);
-
-        // Query 2: Parameterized BLOB read separately to prevent HANA LOB-locator expiration.
-        let blob_sql =
-            format!("SELECT TOP 1 {q_blob} FROM {q_table} WHERE {q_key} = ?{order_clause}");
-        let mut blob_stmt = conn
-            .connection()
-            .prepare(&blob_sql)
-            .await
-            .map_err(|e| CapEdgeError::Database(e.to_string()))?;
-        let mut blob_rs = blob_stmt
-            .execute(&(key,))
-            .await
-            .map_err(|e| CapEdgeError::Database(e.to_string()))?
-            .into_result_set()
-            .map_err(|e| CapEdgeError::Database(e.to_string()))?;
-
-        let Some(blob_row) = blob_rs
-            .next_row()
-            .await
-            .map_err(|e| CapEdgeError::Database(e.to_string()))?
-        else {
-            tracing::warn!(
-                table,
-                key,
-                "HANA metadata row found but BLOB row disappeared between reads; treating as miss"
-            );
-            return Ok(None);
-        };
-
-        let bytes_opt = extract_blob_row(blob_row).await?;
-        drop(blob_rs);
-        drop(blob_stmt);
+        let (content_hash, mime_type, bytes_opt) = extract_combined_row(row).await?;
+        drop(rs);
 
         let Some(bytes) = bytes_opt else {
             tracing::warn!(
@@ -275,29 +247,29 @@ impl BlobStore for HanaBlobStore {
     }
 }
 
-async fn extract_metadata_row(row: Row) -> Result<(String, String)> {
+async fn extract_combined_row(row: Row) -> Result<(String, String, Option<Vec<u8>>)> {
     let mut iter = row.into_iter();
-    let hash_val = iter.next().ok_or_else(|| {
-        CapEdgeError::Database("metadata query returned fewer than 2 columns".into())
-    })?;
-    let mime_val = iter.next().ok_or_else(|| {
-        CapEdgeError::Database("metadata query returned fewer than 2 columns".into())
-    })?;
+    let hash_val = iter
+        .next()
+        .ok_or_else(|| CapEdgeError::Database("BLOB query returned fewer than 3 columns".into()))?;
+    let mime_val = iter
+        .next()
+        .ok_or_else(|| CapEdgeError::Database("BLOB query returned fewer than 3 columns".into()))?;
+    let blob_val = iter
+        .next()
+        .ok_or_else(|| CapEdgeError::Database("BLOB query returned fewer than 3 columns".into()))?;
 
     let content_hash = hdb_value_to_string(hash_val).await?.unwrap_or_default();
     let mime_type = hdb_value_to_string(mime_val)
         .await?
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "application/octet-stream".to_string());
+    let bytes = hdb_value_to_blob(blob_val).await?;
 
-    Ok((content_hash, mime_type))
+    Ok((content_hash, mime_type, bytes))
 }
 
-async fn extract_blob_row(row: Row) -> Result<Option<Vec<u8>>> {
-    let Some(val) = row.into_iter().next() else {
-        return Ok(None);
-    };
-
+async fn hdb_value_to_blob(val: HdbValue<'_>) -> Result<Option<Vec<u8>>> {
     let bytes = match val {
         HdbValue::NULL => return Ok(None),
         HdbValue::ASYNC_BLOB(blob) => blob

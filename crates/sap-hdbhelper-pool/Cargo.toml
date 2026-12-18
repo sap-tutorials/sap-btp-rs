@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Pure-async deadpool connection pool for SAP HANA Cloud over hdbconnect_async with SAP BTP VCAP_SERVICES integration"
+description = "Pure-async deadpool connection pool for SAP HANA Cloud wrapping sap-hdbhelper-rs (async-only feature) with SAP BTP VCAP_SERVICES integration"
 keywords = ["sap", "hana", "pool", "deadpool", "btp"]
 categories = ["database", "asynchronous"]
 
@@ -15,8 +15,8 @@ workspace = true
 
 [dependencies]
 deadpool.workspace = true
-hdbconnect_async.workspace = true
 sap-btp-env.workspace = true
+sap-hdbhelper-rs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

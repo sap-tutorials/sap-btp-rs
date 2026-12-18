@@ -2742,12 +2742,26 @@ name = "sap-hdbhelper-pool"
 version = "0.1.0"
 dependencies = [
  "deadpool",
- "hdbconnect_async",
  "sap-btp-env",
+ "sap-hdbhelper-rs",
  "serde",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "sap-hdbhelper-rs"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ee3ad92490fda6c6cc9e2cee6d1f08c2012c245f783f05fc6ca5ced15b6cc02"
+dependencies = [
+ "hdbconnect_async",
+ "log",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

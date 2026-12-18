@@ -1,7 +1,13 @@
-//! Pure-async SAP HANA Cloud connection pool built on `hdbconnect_async` and `deadpool::managed`.
+//! Pure-async SAP HANA Cloud connection pool wrapping [`hdbhelper::AsyncDb`] (`sap-hdbhelper-rs`
+//! with `default-features = false, features = ["async"]`) via `deadpool::managed`.
 //!
-//! Uses `hdbconnect_async` without unifying `hdbconnect`'s `sync` feature so that
-//! `PreparedStatement` and streaming `BLob` result-set drops always execute the async path cleanly.
+//! Features:
+//! - Pure-async `hdbconnect_async` dependency tree (zero `hdbconnect/sync` feature unification)
+//! - 2 MiB default LOB read chunk size (`set_lob_read_length`) so large HANA BLOBs transfer in a
+//!   single network roundtrip
+//! - Ergonomic construction from [`hdbhelper::ConnectionConfig`], [`sap_btp_env::BtpEnvironment`],
+//!   or [`hdbhelper::EnvOptions`]
+//! - Optional `SELECT 1 FROM DUMMY` ping validation on connection recycle
 
 pub mod error;
 
@@ -9,119 +15,21 @@ use std::time::Duration;
 
 use deadpool::Runtime;
 use deadpool::managed::{Manager, Metrics, Object, Pool, RecycleError, RecycleResult};
-use hdbconnect_async::{ConnectParams, Connection, HdbError, ServerCerts};
-use sap_btp_env::{BtpEnvironment, HanaCredentials, SecretString, ensure_rustls_ring_provider};
+use sap_btp_env::{BtpEnvironment, HanaCredentials, ensure_rustls_ring_provider};
 use serde::Serialize;
 
 pub use error::{HanaPoolError, Result};
-pub use hdbconnect_async;
-
-/// Default SAP HANA Cloud SQL port (`443`).
-pub const DEFAULT_PORT: u16 = 443;
+pub use hdbhelper;
+pub use hdbhelper::hdbconnect_async;
 
 /// Default maximum number of concurrent SAP HANA connections in a [`HanaPool`].
 pub const DEFAULT_MAX_SIZE: usize = 16;
 
-/// Checked-out pooled SAP HANA connection handle that dereferences to [`AsyncHanaConn`].
+/// Default LOB read chunk length (2 MiB) so typical compressed BLOBs transfer in 1 roundtrip.
+pub const DEFAULT_LOB_READ_LENGTH: u32 = 2 * 1024 * 1024;
+
+/// Checked-out pooled SAP HANA connection handle that dereferences to [`hdbhelper::AsyncDb`].
 pub type PooledHana = Object<HanaManager>;
-
-/// Explicit SAP HANA connection parameters for [`HanaPool`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectionConfig {
-    /// HANA host name or IP address.
-    pub host: String,
-    /// HANA SQL port (defaults to `443`).
-    pub port: u16,
-    /// Database user name.
-    pub user: String,
-    /// Database user password (redacted in `Debug`, zeroized on drop).
-    pub password: SecretString,
-    /// Optional default schema to activate via `SET SCHEMA` after connecting.
-    pub schema: String,
-    /// Enable TLS encryption (`true` for SAP HANA Cloud).
-    pub encrypt: bool,
-    /// Optional PEM-encoded server CA certificate from service credentials.
-    pub certificate: Option<String>,
-    /// Validate server TLS certificate when `encrypt` is `true` (defaults to `true`).
-    pub validate_certificate: bool,
-}
-
-impl Default for ConnectionConfig {
-    fn default() -> Self {
-        Self {
-            host: String::new(),
-            port: DEFAULT_PORT,
-            user: String::new(),
-            password: SecretString::default(),
-            schema: String::new(),
-            encrypt: true,
-            certificate: None,
-            validate_certificate: true,
-        }
-    }
-}
-
-impl ConnectionConfig {
-    /// Build `hdbconnect_async::ConnectParams` from this configuration.
-    pub fn to_connect_params(&self) -> Result<ConnectParams> {
-        if self.host.trim().is_empty() {
-            return Err(HanaPoolError::Config(
-                "HANA connection host must not be empty".into(),
-            ));
-        }
-        let mut builder = ConnectParams::builder();
-        builder
-            .hostname(&self.host)
-            .port(self.port)
-            .dbuser(&self.user)
-            .password(self.password.expose());
-
-        if self.encrypt {
-            ensure_rustls_ring_provider();
-            if self.validate_certificate {
-                if let Some(cert) = &self.certificate
-                    && !cert.trim().is_empty()
-                {
-                    builder.tls_with(ServerCerts::Direct(cert.clone()));
-                }
-                builder.tls_with(ServerCerts::RootCertificates);
-            } else {
-                builder.tls_without_server_verification();
-            }
-        }
-
-        Ok(builder.build()?)
-    }
-}
-
-/// Thin async SAP HANA connection wrapper managed by [`HanaPool`].
-#[derive(Debug)]
-pub struct AsyncHanaConn {
-    conn: Connection,
-    schema: String,
-}
-
-impl AsyncHanaConn {
-    /// Borrow the underlying [`hdbconnect_async::Connection`].
-    #[must_use]
-    pub fn connection(&self) -> &Connection {
-        &self.conn
-    }
-
-    /// Return the configured default schema (may be empty).
-    #[must_use]
-    pub fn schema(&self) -> &str {
-        &self.schema
-    }
-
-    /// Verify that the database connection is alive (`SELECT 1 FROM DUMMY`).
-    pub async fn ping(&self) -> bool {
-        match self.conn.query("SELECT 1 FROM DUMMY").await {
-            Ok(rs) => rs.try_into::<i32>().await.is_ok(),
-            Err(_) => false,
-        }
-    }
-}
 
 /// Configuration for [`HanaPool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +44,8 @@ pub struct HanaPoolConfig {
     pub recycle_timeout: Option<Duration>,
     /// Whether to run `conn.ping().await` (`SELECT 1 FROM DUMMY`) when recycling a connection (default `true`).
     pub validate_on_recycle: bool,
+    /// LOB read chunk length in bytes configured on each pooled connection (default `2 MiB`).
+    pub lob_read_length: u32,
 }
 
 impl Default for HanaPoolConfig {
@@ -146,6 +56,7 @@ impl Default for HanaPoolConfig {
             create_timeout: Some(Duration::from_secs(15)),
             recycle_timeout: Some(Duration::from_secs(5)),
             validate_on_recycle: true,
+            lob_read_length: DEFAULT_LOB_READ_LENGTH,
         }
     }
 }
@@ -191,6 +102,13 @@ impl HanaPoolConfig {
         self.validate_on_recycle = validate;
         self
     }
+
+    /// Override the LOB read chunk length (in bytes) configured on each pooled connection.
+    #[must_use]
+    pub fn with_lob_read_length(mut self, bytes: u32) -> Self {
+        self.lob_read_length = bytes;
+        self
+    }
 }
 
 /// Snapshot of runtime [`HanaPool`] utilization metrics.
@@ -206,22 +124,22 @@ pub struct PoolStatus {
     pub max_size: usize,
 }
 
-/// Convert [`sap_btp_env::HanaCredentials`] into a [`ConnectionConfig`].
+/// Convert [`sap_btp_env::HanaCredentials`] into a [`hdbhelper::ConnectionConfig`].
 ///
 /// Defaults port `0` to `443` and enables TLS automatically for SAP HANA Cloud bindings via
 /// [`HanaCredentials::effective_encrypt`].
 #[must_use]
-pub fn credentials_to_connection_config(creds: &HanaCredentials) -> ConnectionConfig {
+pub fn credentials_to_connection_config(creds: &HanaCredentials) -> hdbhelper::ConnectionConfig {
     let port = if creds.port == 0 {
-        DEFAULT_PORT
+        hdbhelper::DEFAULT_PORT
     } else {
         creds.port
     };
-    ConnectionConfig {
+    hdbhelper::ConnectionConfig {
         host: creds.host.clone(),
         port,
         user: creds.user.clone(),
-        password: creds.password.clone(),
+        password: creds.password.expose().to_string(),
         schema: creds.schema.clone(),
         encrypt: creds.effective_encrypt(),
         certificate: creds.certificate.clone(),
@@ -229,26 +147,35 @@ pub fn credentials_to_connection_config(creds: &HanaCredentials) -> ConnectionCo
     }
 }
 
-/// `deadpool::managed::Manager` implementation for pure-async SAP HANA connections.
+/// `deadpool::managed::Manager` implementation for pure-async [`hdbhelper::AsyncDb`] connections.
 #[derive(Debug, Clone)]
 pub struct HanaManager {
-    config: ConnectionConfig,
+    config: hdbhelper::ConnectionConfig,
     validate_on_recycle: bool,
+    lob_read_length: u32,
 }
 
 impl HanaManager {
     /// Create a new [`HanaManager`] with explicit connection config and recycle validation toggle.
     #[must_use]
-    pub fn new(config: ConnectionConfig, validate_on_recycle: bool) -> Self {
+    pub fn new(config: hdbhelper::ConnectionConfig, validate_on_recycle: bool) -> Self {
         Self {
             config,
             validate_on_recycle,
+            lob_read_length: DEFAULT_LOB_READ_LENGTH,
         }
     }
 
-    /// Borrow the underlying [`ConnectionConfig`].
+    /// Configure the LOB read chunk length applied to newly opened connections.
     #[must_use]
-    pub fn config(&self) -> &ConnectionConfig {
+    pub fn with_lob_read_length(mut self, bytes: u32) -> Self {
+        self.lob_read_length = bytes;
+        self
+    }
+
+    /// Borrow the underlying [`hdbhelper::ConnectionConfig`].
+    #[must_use]
+    pub fn config(&self) -> &hdbhelper::ConnectionConfig {
         &self.config
     }
 
@@ -260,29 +187,24 @@ impl HanaManager {
 }
 
 impl Manager for HanaManager {
-    type Type = AsyncHanaConn;
-    type Error = HdbError;
+    type Type = hdbhelper::AsyncDb;
+    type Error = hdbhelper::HdbHelperError;
 
     async fn create(&self) -> std::result::Result<Self::Type, Self::Error> {
         tracing::debug!(
             host = %self.config.host,
             port = self.config.port,
             schema = %self.config.schema,
-            "opening new pooled pure-async SAP HANA connection"
+            lob_read_length = self.lob_read_length,
+            "opening new pooled pure-async SAP HANA connection via sap-hdbhelper-rs"
         );
-        let params = self
-            .config
-            .to_connect_params()
-            .map_err(|e| HdbError::Usage(e.to_string().into()))?;
-        let conn = Connection::new(params).await?;
-        if !self.config.schema.trim().is_empty() {
-            let quoted = format!("\"{}\"", self.config.schema.replace('"', "\"\""));
-            conn.exec(&format!("SET SCHEMA {quoted}")).await?;
+        let db = hdbhelper::async_open(&self.config).await?;
+        if self.lob_read_length > 0 {
+            db.connection()
+                .set_lob_read_length(self.lob_read_length)
+                .await;
         }
-        Ok(AsyncHanaConn {
-            conn,
-            schema: self.config.schema.clone(),
-        })
+        Ok(db)
     }
 
     async fn recycle(
@@ -298,15 +220,18 @@ impl Manager for HanaManager {
     }
 }
 
-/// Ergonomic pure-async SAP HANA connection pool backed by `deadpool::managed`.
+/// Ergonomic pure-async SAP HANA connection pool backed by `deadpool::managed` and `sap-hdbhelper-rs`.
 #[derive(Clone)]
 pub struct HanaPool {
     pool: Pool<HanaManager>,
 }
 
 impl HanaPool {
-    /// Build a [`HanaPool`] from an explicit [`ConnectionConfig`] and [`HanaPoolConfig`].
-    pub fn from_config(config: ConnectionConfig, pool_config: HanaPoolConfig) -> Result<Self> {
+    /// Build a [`HanaPool`] from an explicit [`hdbhelper::ConnectionConfig`] and [`HanaPoolConfig`].
+    pub fn from_config(
+        config: hdbhelper::ConnectionConfig,
+        pool_config: HanaPoolConfig,
+    ) -> Result<Self> {
         if pool_config.max_size == 0 {
             return Err(HanaPoolError::Config(
                 "pool max_size must be greater than 0".into(),
@@ -320,7 +245,8 @@ impl HanaPool {
 
         ensure_rustls_ring_provider();
 
-        let manager = HanaManager::new(config, pool_config.validate_on_recycle);
+        let manager = HanaManager::new(config, pool_config.validate_on_recycle)
+            .with_lob_read_length(pool_config.lob_read_length);
         let pool = Pool::builder(manager)
             .max_size(pool_config.max_size)
             .wait_timeout(pool_config.wait_timeout)
@@ -343,7 +269,13 @@ impl HanaPool {
         Self::from_config(config, pool_config)
     }
 
-    /// Check out a pooled SAP HANA connection (`PooledHana`, dereferencing to [`AsyncHanaConn`]).
+    /// Build a [`HanaPool`] using [`hdbhelper::load_config_from_env`] (`VCAP_SERVICES` / `default-env.json`).
+    pub fn from_env(opts: hdbhelper::EnvOptions, pool_config: HanaPoolConfig) -> Result<Self> {
+        let config = hdbhelper::load_config_from_env(&opts)?;
+        Self::from_config(config, pool_config)
+    }
+
+    /// Check out a pooled SAP HANA connection (`PooledHana`, dereferencing to [`hdbhelper::AsyncDb`]).
     pub async fn get(&self) -> Result<PooledHana> {
         Ok(self.pool.get().await?)
     }
@@ -386,6 +318,7 @@ impl HanaPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sap_btp_env::SecretString;
 
     #[test]
     fn converts_hana_credentials_to_connection_config() {
@@ -408,7 +341,7 @@ mod tests {
         assert_eq!(cfg.host, "hana.eu10.hanacloud.ondemand.com");
         assert_eq!(cfg.port, 443);
         assert_eq!(cfg.user, "RT_USER");
-        assert_eq!(cfg.password.expose(), "s3cr3t");
+        assert_eq!(cfg.password, "s3cr3t");
         assert_eq!(cfg.schema, "APP_SCHEMA");
         assert!(cfg.encrypt);
         assert!(cfg.validate_certificate);
@@ -430,7 +363,7 @@ mod tests {
             hdi_password: None,
         };
         let cfg = credentials_to_connection_config(&creds);
-        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert_eq!(cfg.port, hdbhelper::DEFAULT_PORT);
         assert!(!cfg.validate_certificate);
     }
 
@@ -467,16 +400,16 @@ mod tests {
 
     #[test]
     fn rejects_invalid_pool_or_connection_config() {
-        let valid = ConnectionConfig {
+        let valid = hdbhelper::ConnectionConfig {
             host: "hana.example.internal".into(),
-            ..ConnectionConfig::default()
+            ..hdbhelper::ConnectionConfig::default()
         };
         let err = HanaPool::from_config(valid, HanaPoolConfig::new().with_max_size(0))
             .err()
             .expect("zero max_size should fail");
         assert!(matches!(err, HanaPoolError::Config(_)));
 
-        let empty_host = ConnectionConfig::default();
+        let empty_host = hdbhelper::ConnectionConfig::default();
         let err = HanaPool::from_config(empty_host, HanaPoolConfig::default())
             .err()
             .expect("empty host should fail");

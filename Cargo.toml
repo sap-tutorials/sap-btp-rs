@@ -50,8 +50,8 @@ sap-img-cdn = { version = "0.1.0", path = "crates/sap-img-cdn" }
 sap-xs-router = { version = "0.1.0", path = "crates/sap-xs-router" }
 sap-cap-edge = { version = "0.1.0", path = "crates/sap-cap-edge" }
 
-# SAP HANA driver helper (published on crates.io)
-sap-hdbhelper-rs = "1.0.3"
+# SAP HANA pure-async driver (avoids hdbconnect_impl 0.33 sync+async Drop panic)
+hdbconnect_async = "0.33"
 
 # Async runtime & HTTP stack
 tokio = { version = "1", features = ["full"] }

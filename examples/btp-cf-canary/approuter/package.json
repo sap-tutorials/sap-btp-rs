@@ -1,0 +1,15 @@
+{
+  "name": "btp-canary-approuter",
+  "version": "0.2.0",
+  "description": "Hybrid @sap/approuter + approuter-rs Rust accelerator pilot",
+  "private": true,
+  "dependencies": {
+    "@sap/approuter": "^23.5.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "chmod +x ./bin/approuter-rs && exec ./bin/approuter-rs --xs-app xs-app.json --config approuter-rs.toml -- node node_modules/@sap/approuter/approuter.js"
+  }
+}

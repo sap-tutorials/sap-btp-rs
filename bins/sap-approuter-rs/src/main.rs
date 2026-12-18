@@ -17,10 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::middleware;
+use axum::routing::get;
 use clap::Parser;
 use sap_btp_env::{BtpEnvironment, ensure_rustls_ring_provider};
 use sap_btp_observability::{LoggingConfig, correlation_id_middleware, init_logging};
-use sap_img_cdn::{ImgCdnConfig, ImgCdnService, img_cdn_router};
+use sap_img_cdn::{ImgCdnConfig, ImgCdnService, img_cdn_handler};
 use sap_xs_router::{
     NodeBackend, NodeSupervisor, RedirectEngine, RouteHeaderRule, StaticDirIndex, SupervisorConfig,
     XsAppConfig, XsRouter, pick_free_loopback_port,
@@ -349,8 +350,16 @@ async fn main() -> ExitCode {
 
         match ImgCdnService::new(img_cfg) {
             Ok(svc) => {
-                info!(mount = %cli.img_cdn_path, "mounted native Rust /img-cdn service");
-                xs_router = xs_router.mount_router(&cli.img_cdn_path, img_cdn_router(svc));
+                let mount_path = if cli.img_cdn_path.starts_with('/') {
+                    cli.img_cdn_path.clone()
+                } else {
+                    format!("/{}", cli.img_cdn_path)
+                };
+                info!(mount = %mount_path, "mounted native Rust /img-cdn service");
+                let sub = axum::Router::new()
+                    .route(&mount_path, get(img_cdn_handler))
+                    .with_state(svc);
+                xs_router = xs_router.merge_router(sub);
             }
             Err(err) => {
                 warn!(error = %err, "failed to initialize /img-cdn service; continuing without it");

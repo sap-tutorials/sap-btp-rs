@@ -1,0 +1,31 @@
+{
+  "name": "btp-canary-srv",
+  "version": "0.2.0",
+  "description": "Hybrid CAP Node.js + cap-edge-rs Rust data-plane pilot over tutorials-hana (read-only)",
+  "private": true,
+  "dependencies": {
+    "@cap-js/hana": "^3.1.2",
+    "@sap/cds": "^10.2.0",
+    "@sap/cds-compiler": "^7.2.1",
+    "@sap/xssec": "^4.13.1",
+    "express": "^4.21.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "chmod +x ./bin/cap-edge-rs && exec ./bin/cap-edge-rs --config cap-edge.toml --readiness-path /health/ready -- ./node_modules/.bin/cds-serve"
+  },
+  "cds": {
+    "requires": {
+      "[production]": {
+        "db": {
+          "kind": "hana"
+        },
+        "auth": {
+          "kind": "xsuaa"
+        }
+      }
+    }
+  }
+}

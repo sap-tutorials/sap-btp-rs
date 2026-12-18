@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>SAP BTP Rust Hybrid Pilot Dashboard</title>
+  <style>
+    :root { --bg: #f5f6f7; --card: #fff; --ink: #1d2d3e; --muted: #556b82; --brand: #0064d9; --ok: #107e3e; --border: #d9e0e7; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "72", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); line-height: 1.5; }
+    header { background: linear-gradient(135deg, #003b80, #0064d9); color: #fff; padding: 1.75rem 2rem; }
+    header h1 { margin: 0 0 .25rem; font-size: 1.5rem; }
+    header p { margin: 0; opacity: .9; font-size: .95rem; }
+    main { max-width: 1120px; margin: 1.5rem auto; padding: 0 1.25rem 3rem; display: grid; gap: 1.25rem; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1.25rem; display: flex; flex-direction: column; gap: .75rem; }
+    .card h2 { margin: 0; font-size: 1.05rem; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: .72rem; font-weight: 600; padding: .15rem .5rem; border-radius: 999px; background: #e8f1fd; color: var(--brand); }
+    .badge.rust { background: #fff0e6; color: #b54708; }
+    .badge.node { background: #e6f4ea; color: var(--ok); }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+    button, a.btn { background: var(--brand); color: #fff; border: 0; border-radius: 6px; padding: .45rem .8rem; font-size: .85rem; cursor: pointer; text-decoration: none; display: inline-block; }
+    button.secondary, a.btn.secondary { background: #edf1f5; color: var(--ink); }
+    pre { margin: 0; background: #131c26; color: #dce7f3; padding: .75rem; border-radius: 6px; font-size: .78rem; overflow: auto; max-height: 260px; white-space: pre-wrap; word-break: break-word; }
+    .meta { font-size: .8rem; color: var(--muted); }
+    .wide { grid-column: 1 / -1; }
+    img.preview { max-width: 100%; border: 1px solid var(--border); border-radius: 6px; display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SAP BTP Rust Hybrid Pilot (`sap-btp-rs`)</h1>
+    <p>Live Cloud Foundry stack: <code>approuter-rs</code> + <code>@sap/approuter</code> → <code>cap-edge-rs</code> + CAP OData v4 (<code>@sap/cds</code>) + <code>sap-hdbhelper-rs</code> → SAP HANA Cloud</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>1. CAP OData v4 (HANA Read-Only) <span class="badge node">CAP + cap-edge-rs</span></h2>
+      <div class="meta">Proxied by Rust <code>approuter-rs</code> → Rust <code>cap-edge-rs</code> (rate-limited) → Node <code>@sap/cds</code> OData v4 over <code>tutorials-hana</code>.</div>
+      <div class="actions">
+        <button onclick="probe('/odata/v4/catalog/Tutorials?$top=5&$select=slug,title,stepCount&$count=true', 'out-odata')">Top 5 Tutorials</button>
+        <button class="secondary" onclick="probe('/odata/v4/catalog/Missions?$top=5&$select=slug,title&$count=true', 'out-odata')">Missions</button>
+        <button class="secondary" onclick="probe('/odata/v4/catalog/Groups?$top=5&$select=slug,title&$count=true', 'out-odata')">Groups</button>
+        <button class="secondary" onclick="probe('/odata/v4/catalog/$metadata', 'out-odata', true)">$metadata</button>
+      </div>
+      <pre id="out-odata">Click a button to query live OData v4 from HANA Cloud...</pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Zero-Gunzip HANA BLOB Fast-Path <span class="badge rust">100% Rust</span></h2>
+      <div class="meta"><code>approuter-rs</code> → <code>cap-edge-rs</code> → <code>sap-hdbhelper-pool</code> reads gzipped tutorial HTML directly from HANA with zero V8 allocation and streams <code>Content-Encoding: gzip</code>.</div>
+      <div class="actions">
+        <button onclick="probeBlob('/tutorials/ai-skills-library')">Fetch ai-skills-library</button>
+        <button class="secondary" onclick="probeBlob('/tutorials/hana-cloud-mission-extend-02')">Fetch hana-cloud-mission-extend-02</button>
+        <a class="btn secondary" href="/tutorials/ai-skills-library" target="_blank">Open Rendered HTML</a>
+      </div>
+      <pre id="out-blob">Click twice to watch X-Content-Source flip rust-edge-db → rust-edge-cache...</pre>
+    </section>
+
+    <section class="card">
+      <h2>3. XSUAA SSO Protected CAP OData <span class="badge node">@sap/approuter SSO</span></h2>
+      <div class="meta"><code>approuter-rs</code> fails closed on <code>authenticationType: "xsuaa"</code>, delegating login/cookies/JWT forwarding to unmodified Node <code>@sap/approuter</code> → CAP <code>@requires: 'authenticated-user'</code>.</div>
+      <div class="actions">
+        <a class="btn" href="/login">Sign In (XSUAA)</a>
+        <button class="secondary" onclick="probe('/odata/v4/secure/whoAmI()', 'out-auth')">Call Secure whoAmI()</button>
+        <a class="btn secondary" href="/logout">Logout</a>
+      </div>
+      <pre id="out-auth">Sign in via XSUAA first, then call whoAmI()...</pre>
+    </section>
+
+    <section class="card">
+      <h2>4. Native Rust /img-cdn (SIMD + WebP) <span class="badge rust">sap-img-cdn</span></h2>
+      <div class="meta">SSRF-hardened upstream fetch, SIMD Lanczos3 resize, pure-Rust WebP encoding, and off-heap <code>moka</code> single-flight cache inside <code>approuter-rs</code>.</div>
+      <div class="actions">
+        <button onclick="probeImg()">Resize &amp; Convert to WebP (w=480)</button>
+      </div>
+      <pre id="out-img">Click to inspect X-Img-Cdn + Content-Type headers...</pre>
+      <img id="img-preview" class="preview" alt="Resized WebP preview" />
+    </section>
+
+    <section class="card wide">
+      <h2>5. Phase 1 Pure-Rust CF Canary Probes (64 MB binary_buildpack) <span class="badge rust">btp-cf-canary</span></h2>
+      <div class="meta">Standalone 9.7 MB Rust binary proxied at <code>/canary/*</code> exercising <code>sap-btp-env</code>, <code>sap-hdbhelper-pool</code>, and <code>sap-btp-credstore</code> (mTLS + JWE).</div>
+      <div class="actions">
+        <button onclick="probe('/canary/diagnostics', 'out-canary')">/diagnostics</button>
+        <button class="secondary" onclick="probe('/canary/probes/hana', 'out-canary')">HANA Ping</button>
+        <button class="secondary" onclick="probe('/canary/probes/credstore/CONTENT_API_KEY', 'out-canary')">CredStore mTLS+JWE</button>
+      </div>
+      <pre id="out-canary">Click to invoke live Phase 1 Rust BTP probes...</pre>
+    </section>
+  </main>
+
+  <script>
+    async function probe(url, outId, rawText = false) {
+      const el = document.getElementById(outId);
+      el.textContent = `GET ${url} ...`;
+      const t0 = performance.now();
+      try {
+        const res = await fetch(url, { redirect: 'manual' });
+        const ms = Math.round(performance.now() - t0);
+        const corr = res.headers.get('x-correlationid') || '-';
+        if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+          el.textContent = `HTTP ${res.status} (${ms} ms) — Redirect to XSUAA login. Click "Sign In (XSUAA)" first.`;
+          return;
+        }
+        const text = await res.text();
+        let body = text;
+        if (!rawText) {
+          try { body = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+        } else {
+          body = text.slice(0, 1500) + (text.length > 1500 ? '\n... (truncated)' : '');
+        }
+        el.textContent = `HTTP ${res.status} | ${ms} ms | x-correlationid: ${corr}\n\n${body}`;
+      } catch (err) {
+        el.textContent = `Error: ${err.message}`;
+      }
+    }
+
+    async function probeBlob(url) {
+      const el = document.getElementById('out-blob');
+      el.textContent = `GET ${url} ...`;
+      const t0 = performance.now();
+      try {
+        const res = await fetch(url);
+        const ms = Math.round(performance.now() - t0);
+        const html = await res.text();
+        const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+        const info = {
+          status: res.status,
+          latencyMs: ms,
+          contentType: res.headers.get('content-type'),
+          contentEncoding: res.headers.get('content-encoding'),
+          xContentSource: res.headers.get('x-content-source'),
+          etag: res.headers.get('etag'),
+          cacheControl: res.headers.get('cache-control'),
+          htmlBytes: html.length,
+          pageTitle: titleMatch ? titleMatch[1] : '(no title)',
+        };
+        el.textContent = JSON.stringify(info, null, 2);
+      } catch (err) {
+        el.textContent = `Error: ${err.message}`;
+      }
+    }
+
+    async function probeImg() {
+      const sample = 'https://raw.githubusercontent.com/sap-tutorials/Tutorials/master/tutorials/hcp-create-trial-account/homepage.png';
+      const url = `/img-cdn?u=${encodeURIComponent(sample)}&w=480`;
+      const el = document.getElementById('out-img');
+      const img = document.getElementById('img-preview');
+      el.textContent = `GET ${url} ...`;
+      const t0 = performance.now();
+      try {
+        const res = await fetch(url);
+        const ms = Math.round(performance.now() - t0);
+        const blob = await res.blob();
+        el.textContent = JSON.stringify({
+          status: res.status,
+          latencyMs: ms,
+          contentType: res.headers.get('content-type'),
+          xImgCdn: res.headers.get('x-img-cdn'),
+          cacheControl: res.headers.get('cache-control'),
+          bytes: blob.size,
+        }, null, 2);
+        if (res.ok) {
+          img.src = URL.createObjectURL(blob);
+          img.style.display = 'block';
+        }
+      } catch (err) {
+        el.textContent = `Error: ${err.message}`;
+      }
+    }
+  </script>
+</body>
+</html>

@@ -16,7 +16,6 @@ use http::{HeaderMap, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use reqwest::redirect::Policy;
 use sap_btp_env::ensure_rustls_ring_provider;
-use sap_btp_oauth::build_http_client;
 use tracing::{debug, warn};
 use url::Url;
 use uuid::Uuid;
@@ -67,11 +66,25 @@ pub struct ReverseProxy {
 
 impl ReverseProxy {
     /// Build a new [`ReverseProxy`] with pooled pure-Rust (`rustls`/`ring`) HTTP clients.
+    ///
+    /// Both `http_client` and `delegate_client` disable automatic redirect following and automatic
+    /// gzip decompression so reverse-proxied `301`/`302` redirects and `Content-Encoding: gzip`
+    /// payloads pass through end-to-end with zero re-compression.
     pub fn new(timeout: Duration) -> Result<Self> {
         ensure_rustls_ring_provider();
-        let http_client = build_http_client(timeout, None)?;
+        let http_client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .no_gzip()
+            .redirect(Policy::none())
+            .timeout(timeout)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| {
+                XsRouterError::ProxyTransport(format!("proxy client build failed: {e}"))
+            })?;
         let delegate_client = reqwest::Client::builder()
             .use_rustls_tls()
+            .no_gzip()
             .redirect(Policy::none())
             .timeout(timeout)
             .pool_idle_timeout(Duration::from_secs(30))

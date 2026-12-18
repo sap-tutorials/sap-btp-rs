@@ -1,0 +1,9 @@
+# approuter-rs configuration for btp-canary-approuter
+allowed_redirect_origins = ["https://developers.sap.com"]
+
+[img_cdn]
+enabled = true
+allowed_hosts = ["raw.githubusercontent.com"]
+max_width = 2400
+cache_max_bytes = 67108864
+heal_enabled = false

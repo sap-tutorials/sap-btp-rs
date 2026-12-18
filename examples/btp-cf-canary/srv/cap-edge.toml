@@ -1,0 +1,26 @@
+# cap-edge-rs configuration for btp-canary-srv (hybrid CAP + Rust data-plane edge)
+cache_max_bytes = 67108864          # 64 MiB off-heap compressed BLOB cache
+cache_ttl_secs = 300                # 5-minute TTL coherence backstop
+max_concurrent_db_reads = 32        # Pre-V8 concurrency load shedding (503 + Retry-After)
+load_shed_retry_after_secs = 5
+
+# Zero-gunzip HANA BLOB fast-path reading real tutorials-ims HTML BLOBs from tutorials-hana!
+[[blob_routes]]
+path_prefix = "/content/tutorials/"
+table = "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT"
+fallback_table = "COM_SAP_DEVELOPERS_IMS_CONTENTFILES"
+fallback_version_column = "VERSION"
+key_column = "SLUG"
+blob_column = "CONTENT"
+hash_column = "CONTENTHASH"
+mime_column = "MIMETYPE"
+stored_gzip = true
+lowercase_canonical_redirect = true
+passthrough_prefixes = ["group-", "mission-"]
+cache_control = "public, max-age=300, stale-while-revalidate=3600"
+
+# Pre-V8 per-IP edge rate limit on public OData catalog queries
+[[rate_limits]]
+path_prefix = "/odata/v4/catalog/"
+requests_per_minute = 180
+burst = 60

@@ -10,5 +10,6 @@ mta_archives/
 *.mtar
 node_modules/
 dist/
+examples/btp-cf-canary/*/bin/
 .DS_Store
 Thumbs.db

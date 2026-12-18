@@ -1,0 +1,73 @@
+{
+  "authenticationMethod": "route",
+  "websockets": {
+    "enabled": true
+  },
+  "responseHeaders": [
+    {
+      "name": "Content-Security-Policy",
+      "value": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://raw.githubusercontent.com; connect-src 'self'"
+    },
+    {
+      "name": "Referrer-Policy",
+      "value": "strict-origin-when-cross-origin"
+    },
+    {
+      "name": "X-Content-Type-Options",
+      "value": "nosniff"
+    },
+    {
+      "name": "Strict-Transport-Security",
+      "value": "max-age=31536000; includeSubDomains"
+    }
+  ],
+  "login": {
+    "callbackEndpoint": "/login/callback"
+  },
+  "logout": {
+    "logoutEndpoint": "/logout",
+    "logoutPage": "/"
+  },
+  "errorPage": [
+    { "status": 404, "file": "static/404.html" }
+  ],
+  "routes": [
+    {
+      "source": "^/login(\\?.*)?$",
+      "target": "/index.html",
+      "localDir": "static",
+      "authenticationType": "xsuaa"
+    },
+    {
+      "source": "^/odata/v4/secure/(.*)$",
+      "target": "/odata/v4/secure/$1",
+      "destination": "srv-api",
+      "authenticationType": "xsuaa"
+    },
+    {
+      "source": "^/odata/v4/catalog/(.*)$",
+      "target": "/odata/v4/catalog/$1",
+      "destination": "srv-api",
+      "authenticationType": "none"
+    },
+    {
+      "source": "^/tutorials/(.*)$",
+      "target": "/content/tutorials/$1",
+      "destination": "srv-api",
+      "authenticationType": "none"
+    },
+    {
+      "source": "^/canary/(.*)$",
+      "target": "/$1",
+      "destination": "canary-api",
+      "authenticationType": "none"
+    },
+    {
+      "source": "^/(.*)$",
+      "target": "/$1",
+      "localDir": "static",
+      "authenticationType": "none",
+      "cacheControl": "public, max-age=60"
+    }
+  ]
+}

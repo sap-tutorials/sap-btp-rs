@@ -1,12 +1,13 @@
 _schema-version: "3.3.0"
 ID: sap-btp-rs-canary
-version: 0.1.0
-description: "Pure-Rust Cloud Foundry canary for sap-btp-rs (static musl binary on binary_buildpack)"
+version: 0.2.0
+description: "SAP BTP Rust Hybrid Pilot: pure-Rust CF canary + approuter-rs (@sap/approuter) + cap-edge-rs (CAP OData v4 & zero-gunzip HANA BLOBs)"
 
 parameters:
   enable-parallel-deployments: true
 
 modules:
+  # ── Module 1: Pure-Rust Phase 1 CF Canary (64 MB binary_buildpack) ─────────
   - name: btp-cf-canary
     type: custom
     path: .
@@ -26,10 +27,14 @@ modules:
       RUST_LOG: "btp_cf_canary=info,sap_btp_env=info,sap_btp_observability=info"
       LOG_FORMAT: json
       CREDSTORE_NAMESPACE: tutorials
+    provides:
+      - name: canary-api
+        properties:
+          canary-url: ${default-url}
     build-parameters:
       builder: custom
       commands:
-        - bash build.sh
+        - bash build.sh btp-cf-canary btp-cf-canary dist/btp-cf-canary
       build-result: dist
     requires:
       - name: tutorials-hana
@@ -39,9 +44,84 @@ modules:
       - name: tutorials-destination
       - name: tutorials-cloud-logging
 
+  # ── Module 2: Hybrid CAP Node.js + cap-edge-rs Rust Data-Plane Edge ───────
+  - name: btp-canary-srv
+    type: nodejs
+    path: srv
+    parameters:
+      buildpack: nodejs_buildpack
+      stack: cflinuxfs5
+      memory: 512M
+      disk-quota: 512M
+      instances: 1
+      health-check-type: http
+      health-check-http-endpoint: /health/ready
+      health-check-invocation-timeout: 10
+    properties:
+      NODE_ENV: production
+      LOG_FORMAT: json
+      RUST_LOG: "cap_edge_rs=info,sap_cap_edge=info"
+      # Flip to "true" via `cf set-env btp-canary-srv CAP_EDGE_RS_BYPASS true && cf restart` for live A/B comparison
+      CAP_EDGE_RS_BYPASS: "false"
+    provides:
+      - name: srv-api
+        properties:
+          srv-url: ${default-url}
+    build-parameters:
+      builder: custom
+      commands:
+        - npm install --omit=dev --no-audit --no-fund
+        - bash ../build.sh sap-cap-edge-rs cap-edge-rs bin/cap-edge-rs
+      ignore:
+        - default-env.json
+    requires:
+      - name: tutorials-hana
+      - name: tutorials-xsuaa
+      - name: tutorials-identity
+      - name: tutorials-cloud-logging
+
+  # ── Module 3: Hybrid @sap/approuter + approuter-rs Rust Accelerator ───────
+  - name: btp-canary-approuter
+    type: approuter.nodejs
+    path: approuter
+    parameters:
+      buildpack: nodejs_buildpack
+      stack: cflinuxfs5
+      memory: 256M
+      disk-quota: 512M
+      instances: 1
+      health-check-type: http
+      health-check-http-endpoint: /health.json
+      health-check-invocation-timeout: 10
+    properties:
+      XS_APP_LOG_LEVEL: info
+      LOG_FORMAT: json
+      RUST_LOG: "approuter_rs=info,sap_xs_router=info,sap_img_cdn=info"
+      # Flip to "true" via `cf set-env btp-canary-approuter APPROUTER_RS_BYPASS true && cf restart` for live A/B comparison
+      APPROUTER_RS_BYPASS: "false"
+    build-parameters:
+      builder: custom
+      commands:
+        - npm install --omit=dev --no-audit --no-fund
+        - bash ../build.sh sap-approuter-rs approuter-rs bin/approuter-rs
+      ignore:
+        - default-env.json
+    requires:
+      - name: tutorials-xsuaa
+      - name: srv-api
+        group: destinations
+        properties:
+          name: srv-api
+          url: ~{srv-url}
+          forwardAuthToken: true
+      - name: canary-api
+        group: destinations
+        properties:
+          name: canary-api
+          url: ~{canary-url}
+
 resources:
-  # All bindings are marked optional so the canary deploys cleanly into any CF space,
-  # automatically adopting whichever tutorials-ims services are present in that space.
+  # All bindings adopt existing tutorials-ims DEV instances read-only (zero schema mutations).
   - name: tutorials-hana
     type: org.cloudfoundry.existing-service
     optional: true

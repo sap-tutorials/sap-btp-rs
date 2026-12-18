@@ -36,7 +36,7 @@ pub enum CapEdgeError {
 
     /// SAP HANA driver/helper error.
     #[error("SAP HANA query error: {0}")]
-    Hdb(#[from] sap_hdbhelper_pool::hdbhelper::HdbHelperError),
+    Hdb(#[from] sap_hdbhelper_pool::hdbconnect_async::HdbError),
 
     /// Underlying database error not covered by `HdbHelperError`.
     #[error("database error: {0}")]

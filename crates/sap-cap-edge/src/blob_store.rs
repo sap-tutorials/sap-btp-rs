@@ -8,8 +8,7 @@ use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use sap_hdbhelper_pool::HanaPool;
-use sap_hdbhelper_pool::hdbhelper::hdbconnect::HdbValue;
-use sap_hdbhelper_pool::hdbhelper::hdbconnect_async::Row;
+use sap_hdbhelper_pool::hdbconnect_async::{HdbValue, Row};
 
 use crate::config::BlobRouteConfig;
 use crate::error::{CapEdgeError, Result};
@@ -169,7 +168,7 @@ impl HanaBlobStore {
             None => String::new(),
         };
 
-        // Query 1: Metadata only (no LOB locator open on this statement).
+        // Query 1: Parameterized metadata read (no LOB locator open on this statement).
         let meta_sql = format!(
             "SELECT TOP 1 {q_hash}, {q_mime} FROM {q_table} WHERE {q_key} = ?{order_clause}"
         );
@@ -197,7 +196,7 @@ impl HanaBlobStore {
         drop(meta_rs);
         drop(meta_stmt);
 
-        // Query 2: BLOB read separately to prevent HANA LOB-locator expiration across statements.
+        // Query 2: Parameterized BLOB read separately to prevent HANA LOB-locator expiration.
         let blob_sql =
             format!("SELECT TOP 1 {q_blob} FROM {q_table} WHERE {q_key} = ?{order_clause}");
         let mut blob_stmt = conn
@@ -217,7 +216,6 @@ impl HanaBlobStore {
             .await
             .map_err(|e| CapEdgeError::Database(e.to_string()))?
         else {
-            // Soft miss if a concurrent overwrite raced between metadata and BLOB read.
             tracing::warn!(
                 table,
                 key,
@@ -226,7 +224,11 @@ impl HanaBlobStore {
             return Ok(None);
         };
 
-        let Some(bytes) = extract_blob_row(blob_row).await? else {
+        let bytes_opt = extract_blob_row(blob_row).await?;
+        drop(blob_rs);
+        drop(blob_stmt);
+
+        let Some(bytes) = bytes_opt else {
             tracing::warn!(
                 table,
                 key,
@@ -302,9 +304,6 @@ async fn extract_blob_row(row: Row) -> Result<Option<Vec<u8>>> {
             .into_bytes()
             .await
             .map_err(|e| CapEdgeError::Database(e.to_string()))?,
-        HdbValue::SYNC_BLOB(blob) => blob
-            .into_bytes()
-            .map_err(|e| CapEdgeError::Database(e.to_string()))?,
         HdbValue::BINARY(bytes) | HdbValue::DBSTRING(bytes) => bytes,
         HdbValue::STRING(s) => s.into_bytes(),
         HdbValue::STR(s) => s.as_bytes().to_vec(),
@@ -346,14 +345,6 @@ async fn hdb_value_to_string(val: HdbValue<'_>) -> Result<Option<String>> {
         HdbValue::ASYNC_NCLOB(nclob) => nclob
             .into_string()
             .await
-            .map(Some)
-            .map_err(|e| CapEdgeError::Database(e.to_string())),
-        HdbValue::SYNC_CLOB(clob) => clob
-            .into_string()
-            .map(Some)
-            .map_err(|e| CapEdgeError::Database(e.to_string())),
-        HdbValue::SYNC_NCLOB(nclob) => nclob
-            .into_string()
             .map(Some)
             .map_err(|e| CapEdgeError::Database(e.to_string())),
         other => Ok(Some(format!("{other}"))),

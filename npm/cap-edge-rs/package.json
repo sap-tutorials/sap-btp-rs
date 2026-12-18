@@ -1,0 +1,45 @@
+{
+  "name": "@sap-tutorials/cap-edge-rs",
+  "version": "0.1.0",
+  "description": "Drop-in Rust CAP edge proxy, JWT verifier, and HANA hot-path accelerator for SAP BTP Cloud Foundry with instant Node.js bypass kill-switch",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sap-tutorials/sap-btp-rs.git",
+    "directory": "npm/cap-edge-rs"
+  },
+  "homepage": "https://github.com/sap-tutorials/sap-btp-rs",
+  "bugs": {
+    "url": "https://github.com/sap-tutorials/sap-btp-rs/issues"
+  },
+  "keywords": [
+    "sap",
+    "btp",
+    "cap",
+    "cds",
+    "cloud-foundry",
+    "rust",
+    "edge-proxy",
+    "hana"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "sap-cap-edge-rs": "./bin/sap-cap-edge-rs.cjs"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@sap-tutorials/cap-edge-rs-linux-x64-musl": "0.1.0",
+    "@sap-tutorials/cap-edge-rs-linux-arm64-musl": "0.1.0",
+    "@sap-tutorials/cap-edge-rs-win32-x64-msvc": "0.1.0",
+    "@sap-tutorials/cap-edge-rs-darwin-arm64": "0.1.0",
+    "@sap-tutorials/cap-edge-rs-darwin-x64": "0.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

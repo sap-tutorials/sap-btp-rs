@@ -1,0 +1,23 @@
+{
+  "name": "@sap-tutorials/approuter-rs-win32-x64-msvc",
+  "version": "0.1.0",
+  "description": "Prebuilt Windows x64 (MSVC) binary for @sap-tutorials/approuter-rs",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sap-tutorials/sap-btp-rs.git",
+    "directory": "npm/approuter-rs/platforms/win32-x64-msvc"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "sap-btp-destination"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SAP BTP Destination Service client with MTA env fallback, OAuth2 token exchange, moka caching, and auth header injection"
+keywords = ["sap", "btp", "destination", "cloud-foundry", "oauth2"]
+categories = ["web-programming::http-client", "authentication"]
+
+[lints]
+workspace = true
+
+[dependencies]
+moka.workspace = true
+reqwest.workspace = true
+sap-btp-env.workspace = true
+sap-btp-oauth.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true

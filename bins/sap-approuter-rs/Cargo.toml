@@ -1,0 +1,36 @@
+[package]
+name = "sap-approuter-rs"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Drop-in Rust AppRouter accelerator binary (xs-app.json RegexSet routing, ReDoS-safe redirects, static serving, /img-cdn, WS splice, and @sap/approuter supervisor)"
+
+[[bin]]
+name = "approuter-rs"
+path = "src/main.rs"
+
+[features]
+default = []
+lossy-webp = ["sap-img-cdn/lossy-webp"]
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+sap-btp-env.workspace = true
+sap-btp-observability.workspace = true
+sap-img-cdn.workspace = true
+sap-xs-router.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

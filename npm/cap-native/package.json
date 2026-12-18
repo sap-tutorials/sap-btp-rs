@@ -1,0 +1,47 @@
+{
+  "name": "@sap-tutorials/cap-native",
+  "version": "0.1.0",
+  "description": "Native Rust guardrails addon for SAP CAP Node.js services (memory safety, Jaccard similarity, read-only SQL & SPARQL AST validation)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sap-tutorials/sap-btp-rs.git",
+    "directory": "npm/cap-native"
+  },
+  "homepage": "https://github.com/sap-tutorials/sap-btp-rs",
+  "bugs": {
+    "url": "https://github.com/sap-tutorials/sap-btp-rs/issues"
+  },
+  "keywords": [
+    "sap",
+    "btp",
+    "cap",
+    "cds",
+    "rust",
+    "napi",
+    "guardrails",
+    "sql",
+    "sparql"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "./index.cjs",
+  "types": "./index.d.ts",
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@sap-tutorials/cap-native-linux-x64-gnu": "0.1.0",
+    "@sap-tutorials/cap-native-linux-x64-musl": "0.1.0",
+    "@sap-tutorials/cap-native-linux-arm64-musl": "0.1.0",
+    "@sap-tutorials/cap-native-win32-x64-msvc": "0.1.0",
+    "@sap-tutorials/cap-native-darwin-arm64": "0.1.0",
+    "@sap-tutorials/cap-native-darwin-x64": "0.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "@sap-tutorials/cap-edge-rs-linux-x64-musl",
+  "version": "0.1.0",
+  "description": "Prebuilt static Linux x64 (musl) binary for @sap-tutorials/cap-edge-rs (compatible with Cloud Foundry cflinuxfs4/cflinuxfs5 and Alpine)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sap-tutorials/sap-btp-rs.git",
+    "directory": "npm/cap-edge-rs/platforms/linux-x64-musl"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "sap-btp-env"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SAP BTP service binding and environment resolver (VCAP_SERVICES, VCAP_APPLICATION, SERVICE_BINDING_ROOT, default-env.json, MTA destinations)"
+keywords = ["sap", "btp", "cloudfoundry", "vcap", "xsenv"]
+categories = ["config", "web-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

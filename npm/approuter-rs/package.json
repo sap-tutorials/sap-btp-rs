@@ -1,0 +1,44 @@
+{
+  "name": "@sap-tutorials/approuter-rs",
+  "version": "0.1.0",
+  "description": "Drop-in Rust AppRouter + /img-cdn accelerator for SAP BTP Cloud Foundry with instant Node.js bypass kill-switch",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sap-tutorials/sap-btp-rs.git",
+    "directory": "npm/approuter-rs"
+  },
+  "homepage": "https://github.com/sap-tutorials/sap-btp-rs",
+  "bugs": {
+    "url": "https://github.com/sap-tutorials/sap-btp-rs/issues"
+  },
+  "keywords": [
+    "sap",
+    "btp",
+    "cloud-foundry",
+    "approuter",
+    "rust",
+    "proxy",
+    "img-cdn"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "sap-approuter-rs": "./bin/sap-approuter-rs.cjs"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@sap-tutorials/approuter-rs-linux-x64-musl": "0.1.0",
+    "@sap-tutorials/approuter-rs-linux-arm64-musl": "0.1.0",
+    "@sap-tutorials/approuter-rs-win32-x64-msvc": "0.1.0",
+    "@sap-tutorials/approuter-rs-darwin-arm64": "0.1.0",
+    "@sap-tutorials/approuter-rs-darwin-x64": "0.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

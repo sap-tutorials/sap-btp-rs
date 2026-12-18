@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.pdb
+default-env.json
+default-env-admin.json
+.cdsrc-private.json
+.env
+.env.local
+mta_archives/
+*.mtar
+node_modules/
+dist/
+.DS_Store
+Thumbs.db

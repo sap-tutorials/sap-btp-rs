@@ -1,0 +1,37 @@
+[package]
+name = "sap-xs-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust SAP AppRouter (xs-app.json) fast-path router, ReDoS-safe redirect engine, CSP splice middleware, static server, HTTP/WebSocket proxy, and Node @sap/approuter supervisor"
+keywords = ["sap", "btp", "approuter", "xs-app", "proxy"]
+categories = ["web-programming::http-server", "network-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+sap-btp-env.workspace = true
+sap-btp-oauth.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+wiremock.workspace = true

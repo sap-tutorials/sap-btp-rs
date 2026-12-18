@@ -1,0 +1,79 @@
+_schema-version: "3.3.0"
+ID: sap-btp-rs-canary
+version: 0.1.0
+description: "Pure-Rust Cloud Foundry canary for sap-btp-rs (static musl binary on binary_buildpack)"
+
+parameters:
+  enable-parallel-deployments: true
+
+modules:
+  - name: btp-cf-canary
+    type: custom
+    path: .
+    parameters:
+      buildpack: binary_buildpack
+      stack: cflinuxfs5
+      memory: 64M
+      disk-quota: 128M
+      instances: 1
+      command: chmod +x ./btp-cf-canary && exec ./btp-cf-canary
+      health-check-type: http
+      health-check-http-endpoint: /health/ready
+      health-check-invocation-timeout: 5
+      readiness-health-check-type: http
+      readiness-health-check-http-endpoint: /health/ready
+    properties:
+      RUST_LOG: "btp_cf_canary=info,sap_btp_env=info,sap_btp_observability=info"
+      LOG_FORMAT: json
+      CREDSTORE_NAMESPACE: tutorials
+    build-parameters:
+      builder: custom
+      commands:
+        - bash build.sh
+      build-result: dist
+    requires:
+      - name: tutorials-hana
+      - name: tutorials-credstore
+      - name: tutorials-xsuaa
+      - name: tutorials-identity
+      - name: tutorials-destination
+      - name: tutorials-cloud-logging
+
+resources:
+  # All bindings are marked optional so the canary deploys cleanly into any CF space,
+  # automatically adopting whichever tutorials-ims services are present in that space.
+  - name: tutorials-hana
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-hana
+
+  - name: tutorials-credstore
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-credstore
+
+  - name: tutorials-xsuaa
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-xsuaa
+
+  - name: tutorials-identity
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-identity
+
+  - name: tutorials-destination
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-destination
+
+  - name: tutorials-cloud-logging
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-cloud-logging

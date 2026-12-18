@@ -1,0 +1,755 @@
+//! Pure-Rust SAP AppRouter (`xs-app.json`) fast-path router, ReDoS-safe redirect engine,
+//! route-scoped CSP header splicer, static asset server, pooled HTTP/WebSocket reverse proxy,
+//! and cross-platform Node `@sap/approuter` supervisor.
+//!
+//! # Architecture (Fail-Closed Hybrid Acceleration)
+//!
+//! `sap-xs-router` accelerates public static assets (`localDir`), safe unauthenticated
+//! destination reads (`authenticationType: "none"`), explicit CSRF-disabled public endpoints
+//! (`csrfProtection: false`), legacy redirects, and route-scoped CSP header splicing directly
+//! in Rust, while **failing closed** to a supervised Node `@sap/approuter` child process for
+//! every authenticated route (`xsuaa` / `ias` / `basic`), `service` route, login/logout/OAuth
+//! shim path, or CSRF-protected mutating request.
+
+pub mod config;
+pub mod error;
+pub mod headers;
+pub mod matcher;
+pub mod proxy;
+pub mod redirects;
+pub mod static_files;
+pub mod supervisor;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, State};
+use axum::response::Response;
+use http::header::{CACHE_CONTROL, LOCATION};
+use http::{HeaderValue, Method, Request, StatusCode};
+use sap_btp_env::MtaDestination;
+use tracing::{debug, warn};
+use url::Url;
+
+pub use config::{
+    AuthenticationMethod, ErrorPage, LoginConfig, LogoutConfig, ResponseHeader, WebsocketsConfig,
+    XsAppConfig, XsRoute, XsScope,
+};
+pub use error::{Result, XsRouterError};
+pub use headers::{HeaderPolicy, HeaderRuleAction, RouteHeaderRule, splice_csp_directive};
+pub use matcher::{MatchedRoute, RouteAction, RouteMatcher, expand_target};
+pub use proxy::{
+    DEFAULT_PROXY_TIMEOUT, NodeBackend, ProxyTarget, ReverseProxy, build_target_url,
+    filter_hop_by_hop_headers,
+};
+pub use redirects::{
+    HitCounter, RedirectEngine, RedirectHit, RedirectRule, StaticDirIndex, is_safe_redirect_target,
+    normalize_legacy_catalog_url,
+};
+pub use static_files::{StaticFileServer, if_none_match_matches, mime_type_for_path};
+pub use supervisor::{NodeSupervisor, SupervisorConfig, pick_free_loopback_port};
+
+/// Optional pre-route hook invoked before redirect and `xs-app.json` evaluation.
+///
+/// Returning `Some(Response)` short-circuits routing (global headers and CSP splice rules are
+/// still applied); returning `None` continues through normal `xs-app.json` dispatch.
+pub type PreRouteHook = Arc<dyn Fn(&Request<Body>) -> Option<Response> + Send + Sync>;
+
+struct XsRouterState {
+    config: XsAppConfig,
+    matcher: RouteMatcher,
+    destinations: HashMap<String, Url>,
+    redirects: Option<Arc<RedirectEngine>>,
+    headers: HeaderPolicy,
+    static_files: StaticFileServer,
+    proxy: ReverseProxy,
+    node_backend: Option<NodeBackend>,
+    pre_route_hook: Option<PreRouteHook>,
+}
+
+/// Unified hybrid SAP AppRouter Axum service.
+pub struct XsRouter {
+    config: XsAppConfig,
+    matcher: RouteMatcher,
+    base_dir: PathBuf,
+    destinations: HashMap<String, Url>,
+    redirects: Option<Arc<RedirectEngine>>,
+    headers: HeaderPolicy,
+    proxy_timeout: Duration,
+    node_backend: Option<NodeBackend>,
+    pre_route_hook: Option<PreRouteHook>,
+    mounted_routers: Vec<(String, Router)>,
+    merged_routers: Vec<Router>,
+}
+
+impl XsRouter {
+    /// Create a new [`XsRouter`] from a parsed [`XsAppConfig`] and approuter base directory
+    /// (the directory containing `localDir` folders such as `static/`).
+    pub fn new(config: XsAppConfig, base_dir: impl Into<PathBuf>) -> Result<Self> {
+        let matcher = RouteMatcher::compile(&config)?;
+        let headers = HeaderPolicy::from_xs_app(&config)?;
+        Ok(Self {
+            config,
+            matcher,
+            base_dir: base_dir.into(),
+            destinations: HashMap::new(),
+            redirects: None,
+            headers,
+            proxy_timeout: DEFAULT_PROXY_TIMEOUT,
+            node_backend: None,
+            pre_route_hook: None,
+            mounted_routers: Vec::new(),
+            merged_routers: Vec::new(),
+        })
+    }
+
+    /// Register MTA destination definitions (e.g. from `BtpEnvironment::destinations()`).
+    pub fn with_destinations(
+        mut self,
+        destinations: impl IntoIterator<Item = MtaDestination>,
+    ) -> Result<Self> {
+        for dest in destinations {
+            let parsed = Url::parse(&dest.url).map_err(|source| XsRouterError::InvalidUrl {
+                url: dest.url.clone(),
+                source,
+            })?;
+            self.destinations.insert(dest.name, parsed);
+        }
+        Ok(self)
+    }
+
+    /// Register a single logical destination URL by name (e.g. `"srv-api"`).
+    pub fn with_destination_url(
+        mut self,
+        name: impl Into<String>,
+        url: impl AsRef<str>,
+    ) -> Result<Self> {
+        let raw = url.as_ref();
+        let parsed = Url::parse(raw).map_err(|source| XsRouterError::InvalidUrl {
+            url: raw.to_string(),
+            source,
+        })?;
+        self.destinations.insert(name.into(), parsed);
+        Ok(self)
+    }
+
+    /// Attach a compiled [`RedirectEngine`] evaluated on `GET`/`HEAD` requests before `xs-app.json` matching.
+    #[must_use]
+    pub fn with_redirects(mut self, redirects: Arc<RedirectEngine>) -> Self {
+        self.redirects = Some(redirects);
+        self
+    }
+
+    /// Append a declarative [`RouteHeaderRule`] (such as a `/devtoberfest` CSP splice).
+    #[must_use]
+    pub fn with_header_rule(mut self, rule: RouteHeaderRule) -> Self {
+        self.headers = self.headers.with_rule(rule);
+        self
+    }
+
+    /// Append multiple declarative [`RouteHeaderRule`] entries.
+    #[must_use]
+    pub fn with_header_rules(mut self, rules: impl IntoIterator<Item = RouteHeaderRule>) -> Self {
+        self.headers = self.headers.with_rules(rules);
+        self
+    }
+
+    /// Replace the [`HeaderPolicy`] completely.
+    #[must_use]
+    pub fn with_header_policy(mut self, policy: HeaderPolicy) -> Self {
+        self.headers = policy;
+        self
+    }
+
+    /// Configure the fallback supervised Node `@sap/approuter` backend.
+    #[must_use]
+    pub fn with_node_backend(mut self, backend: NodeBackend) -> Self {
+        self.node_backend = Some(backend);
+        self
+    }
+
+    /// Override the upstream HTTP reverse-proxy timeout (defaults to [`DEFAULT_PROXY_TIMEOUT`]).
+    #[must_use]
+    pub fn with_proxy_timeout(mut self, timeout: Duration) -> Self {
+        self.proxy_timeout = timeout;
+        self
+    }
+
+    /// Install an optional synchronous pre-route hook executed before redirects and `xs-app.json` routing.
+    #[must_use]
+    pub fn with_pre_route_hook(mut self, hook: PreRouteHook) -> Self {
+        self.pre_route_hook = Some(hook);
+        self
+    }
+
+    /// Nest an external Axum sub-router at `prefix` (e.g. `"/img-cdn"` for `sap-img-cdn`).
+    #[must_use]
+    pub fn mount_router(mut self, prefix: impl Into<String>, router: Router) -> Self {
+        self.mounted_routers.push((prefix.into(), router));
+        self
+    }
+
+    /// Merge an external Axum router (e.g. pre-configured `/img-cdn` or `/healthz` routes)
+    /// directly into the top-level router ahead of the `xs-app.json` fallback handler.
+    #[must_use]
+    pub fn merge_router(mut self, router: Router) -> Self {
+        self.merged_routers.push(router);
+        self
+    }
+
+    /// Access the parsed [`XsAppConfig`].
+    #[must_use]
+    pub fn config(&self) -> &XsAppConfig {
+        &self.config
+    }
+
+    /// Access the compiled [`RouteMatcher`].
+    #[must_use]
+    pub fn matcher(&self) -> &RouteMatcher {
+        &self.matcher
+    }
+
+    /// Access the attached [`RedirectEngine`], if configured.
+    #[must_use]
+    pub fn redirects(&self) -> Option<&Arc<RedirectEngine>> {
+        self.redirects.as_ref()
+    }
+
+    /// Build the unified [`axum::Router`] serving mounted sub-routers, redirects,
+    /// `xs-app.json` static & destination fast paths, and fail-closed Node delegation.
+    pub fn into_axum_router(self) -> Result<Router> {
+        let static_files = StaticFileServer::new(self.base_dir, &self.config.error_page);
+        let proxy = ReverseProxy::new(self.proxy_timeout)?;
+
+        let state = Arc::new(XsRouterState {
+            config: self.config,
+            matcher: self.matcher,
+            destinations: self.destinations,
+            redirects: self.redirects,
+            headers: self.headers,
+            static_files,
+            proxy,
+            node_backend: self.node_backend,
+            pre_route_hook: self.pre_route_hook,
+        });
+
+        let mut router = Router::new();
+        for extra in self.merged_routers {
+            router = router.merge(extra);
+        }
+        for (prefix, sub) in self.mounted_routers {
+            router = router.nest(&prefix, sub);
+        }
+
+        let fallback_router: Router = Router::new().fallback(handle_xs_request).with_state(state);
+
+        Ok(router.fallback_service(fallback_router))
+    }
+}
+
+async fn handle_xs_request(
+    State(state): State<Arc<XsRouterState>>,
+    req: Request<Body>,
+) -> Response {
+    let method = req.method().clone();
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str)
+        .to_string();
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
+    // 1. Optional pluggable pre-route hook
+    if let Some(hook) = &state.pre_route_hook
+        && let Some(mut resp) = hook(&req)
+    {
+        state.headers.apply(&path_and_query, resp.headers_mut());
+        return resp;
+    }
+
+    // 2. ReDoS-safe redirect engine (GET & HEAD only, matching approuter server.js)
+    if (method == Method::GET || method == Method::HEAD)
+        && let Some(redirects) = &state.redirects
+        && let Some(hit) = redirects.resolve(&path_and_query)
+    {
+        let status = StatusCode::from_u16(hit.status_code).unwrap_or(StatusCode::MOVED_PERMANENTLY);
+        let mut builder = Response::builder()
+            .status(status)
+            .header(CACHE_CONTROL, "public, max-age=86400");
+        if let Ok(loc) = HeaderValue::from_str(&hit.location) {
+            builder = builder.header(LOCATION, loc);
+        }
+        let mut resp = builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+        state.headers.apply(&path_and_query, resp.headers_mut());
+        return resp;
+    }
+
+    // 3. Classify route via linear-time RegexSet matcher
+    let ws_enabled = state.config.websockets.enabled;
+    let action = state.matcher.classify(&method, &path_and_query);
+    debug!(method = %method, path = %path_and_query, ?action, "xs-app route classified");
+
+    let mut resp = match action {
+        RouteAction::StaticLocal {
+            local_dir,
+            rewritten_path,
+            cache_control,
+        } => {
+            state
+                .static_files
+                .serve(
+                    &local_dir,
+                    &rewritten_path,
+                    &method,
+                    req.headers(),
+                    cache_control.as_deref(),
+                )
+                .await
+        }
+        RouteAction::ProxyDestination {
+            destination_name,
+            rewritten_path,
+        } => {
+            if let Some(dest_url) = state.destinations.get(&destination_name) {
+                match state
+                    .proxy
+                    .proxy_destination(dest_url, &rewritten_path, req, peer_ip, ws_enabled)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!(
+                            destination = %destination_name,
+                            path = %rewritten_path,
+                            error = %err,
+                            "direct destination proxy failed"
+                        );
+                        state
+                            .static_files
+                            .serve_error_page(StatusCode::BAD_GATEWAY)
+                            .await
+                    }
+                }
+            } else if let Some(backend) = &state.node_backend {
+                // Unregistered destination name -> fail closed to Node delegate
+                delegate_or_error(&state, backend, req, peer_ip, ws_enabled).await
+            } else {
+                warn!(
+                    destination = %destination_name,
+                    "destination not configured and no Node fallback available"
+                );
+                state
+                    .static_files
+                    .serve_error_page(StatusCode::BAD_GATEWAY)
+                    .await
+            }
+        }
+        RouteAction::DelegateToNode => {
+            if let Some(backend) = &state.node_backend {
+                delegate_or_error(&state, backend, req, peer_ip, ws_enabled).await
+            } else {
+                state
+                    .static_files
+                    .serve_error_page(StatusCode::SERVICE_UNAVAILABLE)
+                    .await
+            }
+        }
+    };
+
+    // 4. Apply global xs-app.json responseHeaders + declarative route CSP splice rules
+    state.headers.apply(&path_and_query, resp.headers_mut());
+    resp
+}
+
+async fn delegate_or_error(
+    state: &XsRouterState,
+    backend: &NodeBackend,
+    req: Request<Body>,
+    peer_ip: Option<std::net::IpAddr>,
+    ws_enabled: bool,
+) -> Response {
+    match state
+        .proxy
+        .proxy_to_node(backend, req, peer_ip, ws_enabled)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(error = %err, "Node @sap/approuter delegate proxy failed");
+            state
+                .static_files
+                .serve_error_page(StatusCode::BAD_GATEWAY)
+                .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::routing::get;
+    use http::header::{CONTENT_SECURITY_POLICY, ETAG, IF_NONE_MATCH};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    const FULL_TEST_XS_APP: &str = r#"{
+        "authenticationMethod": "route",
+        "websockets": { "enabled": true },
+        "responseHeaders": [
+            {
+                "name": "Content-Security-Policy",
+                "value": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self'"
+            },
+            {
+                "name": "X-Content-Type-Options",
+                "value": "nosniff"
+            }
+        ],
+        "login": { "callbackEndpoint": "/login/callback" },
+        "logout": {
+            "logoutEndpoint": "/logout",
+            "logoutPage": "/",
+            "backChannelLogoutEndpoint": "/backchannel-logout"
+        },
+        "errorPage": [
+            { "status": 404, "file": "static/404.html" },
+            { "status": 502, "file": "static/502.html" },
+            { "status": 503, "file": "static/503.html" }
+        ],
+        "routes": [
+            {
+                "source": "^/admin-ui/(.*)$",
+                "target": "/admin-ui/$1",
+                "localDir": "static",
+                "authenticationType": "xsuaa",
+                "scope": "$XSAPPNAME.Admin"
+            },
+            {
+                "source": "^/tutorials/(.+)\\.model\\.json(\\?.*)?$",
+                "target": "/content/tutorial-model/$1$2",
+                "destination": "srv-api",
+                "authenticationType": "none"
+            },
+            {
+                "source": "^/mcp/(.*)$",
+                "target": "/mcp/$1",
+                "destination": "srv-api",
+                "authenticationType": "none",
+                "csrfProtection": false
+            },
+            {
+                "source": "^/devtoberfest(/.*)?$",
+                "target": "/devtoberfest$1",
+                "localDir": "static",
+                "authenticationType": "none"
+            },
+            {
+                "source": "^/((?:css|js)/.*)$",
+                "target": "/$1",
+                "localDir": "static",
+                "authenticationType": "none",
+                "cacheControl": "public, max-age=3600"
+            },
+            {
+                "source": "^(.*)$",
+                "localDir": "static",
+                "authenticationType": "none"
+            }
+        ]
+    }"#;
+
+    #[tokio::test]
+    async fn end_to_end_xs_router_static_redirects_csp_proxy_and_node_delegate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let static_dir = tmp.path().join("static");
+        std::fs::create_dir_all(static_dir.join("css")).unwrap();
+        std::fs::create_dir_all(static_dir.join("devtoberfest")).unwrap();
+        std::fs::create_dir_all(static_dir.join("topics").join("cap")).unwrap();
+        std::fs::write(static_dir.join("index.html"), "<h1>Home</h1>").unwrap();
+        std::fs::write(static_dir.join("css").join("main.css"), "h1{margin:0}").unwrap();
+        std::fs::write(
+            static_dir.join("devtoberfest").join("index.html"),
+            "<h1>Devtoberfest</h1>",
+        )
+        .unwrap();
+        std::fs::write(
+            static_dir.join("topics").join("cap").join("index.html"),
+            "<h1>CAP</h1>",
+        )
+        .unwrap();
+        std::fs::write(static_dir.join("404.html"), "<h1>Custom 404</h1>").unwrap();
+        std::fs::write(static_dir.join("502.html"), "<h1>Custom 502</h1>").unwrap();
+        std::fs::write(static_dir.join("503.html"), "<h1>Custom 503</h1>").unwrap();
+
+        let srv_api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/content/tutorial-model/cap-intro"))
+            .and(query_param("v", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"slug":"cap-intro"}"#))
+            .expect(1)
+            .mount(&srv_api)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/mcp/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true}"#))
+            .expect(1)
+            .mount(&srv_api)
+            .await;
+
+        let node_fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/admin-ui/dashboard.html"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "https://uaa.example/oauth/authorize"),
+            )
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/login"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "https://uaa.example/oauth/authorize"),
+            )
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tutorials/cap-intro.model.json"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("csrf-checked-by-node"))
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+
+        let config = XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap();
+        let dir_index = StaticDirIndex::scan(&static_dir).unwrap();
+        let redirects = Arc::new(
+            RedirectEngine::new(
+                vec![
+                    RedirectRule {
+                        id: "evil-redirect".into(),
+                        from_path: "/evil".into(),
+                        to_path: "https://evil.example/phish".into(),
+                        status_code: 302,
+                        is_regex: false,
+                    },
+                    RedirectRule {
+                        id: "good-redirect".into(),
+                        from_path: "/old-docs".into(),
+                        to_path: "/topics/cap/".into(),
+                        status_code: 301,
+                        is_regex: false,
+                    },
+                ],
+                vec!["https://developers.sap.com".into()],
+                dir_index,
+            )
+            .unwrap(),
+        );
+
+        let img_cdn_stub = Router::new().route("/img-cdn", get(|| async { "img-cdn-ok" }));
+
+        let app = XsRouter::new(config, tmp.path())
+            .unwrap()
+            .with_destination_url("srv-api", srv_api.uri())
+            .unwrap()
+            .with_redirects(Arc::clone(&redirects))
+            .with_header_rule(RouteHeaderRule::csp_splice(
+                "/devtoberfest",
+                "script-src",
+                "'unsafe-eval'",
+            ))
+            .with_node_backend(NodeBackend::Tcp(*node_fallback.address()))
+            .merge_router(img_cdn_stub)
+            .into_axum_router()
+            .unwrap();
+
+        // 1. Mounted /img-cdn sub-router works directly
+        let r_cdn = app
+            .clone()
+            .oneshot(Request::get("/img-cdn").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_cdn.status(), StatusCode::OK);
+        assert_eq!(
+            &r_cdn.into_body().collect().await.unwrap().to_bytes()[..],
+            b"img-cdn-ok"
+        );
+
+        // 2. Static file + ETag + 304 Not Modified + global CSP (WITHOUT 'unsafe-eval')
+        let r_css = app
+            .clone()
+            .oneshot(Request::get("/css/main.css").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_css.status(), StatusCode::OK);
+        let etag = r_css
+            .headers()
+            .get(ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let css_csps: Vec<&str> = r_css
+            .headers()
+            .get_all(CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(css_csps.len(), 1);
+        assert!(!css_csps[0].contains("'unsafe-eval'"));
+
+        let r_304 = app
+            .clone()
+            .oneshot(
+                Request::get("/css/main.css")
+                    .header(IF_NONE_MATCH, etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 3. /devtoberfest/ splices 'unsafe-eval' into a SINGLE Content-Security-Policy header
+        let r_devt = app
+            .clone()
+            .oneshot(Request::get("/devtoberfest/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_devt.status(), StatusCode::OK);
+        let devt_csps: Vec<&str> = r_devt
+            .headers()
+            .get_all(CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(devt_csps.len(), 1);
+        assert!(devt_csps[0].contains("'unsafe-eval'"));
+        assert!(devt_csps[0].contains("'wasm-unsafe-eval'"));
+
+        // 4. Path traversal rejected with 403 Forbidden
+        let r_trav = app
+            .clone()
+            .oneshot(
+                Request::get("/../../etc/passwd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_trav.status(), StatusCode::FORBIDDEN);
+
+        // 5. Redirects: AEM /group.foo.html, pre-indexed /topics/cap.html, and open-redirect blocked
+        let r_aem = app
+            .clone()
+            .oneshot(Request::get("/group.foo.html").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_aem.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            r_aem.headers().get(LOCATION).unwrap(),
+            "/tutorials/group-foo"
+        );
+
+        let r_html = app
+            .clone()
+            .oneshot(
+                Request::get("/topics/cap.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_html.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(r_html.headers().get(LOCATION).unwrap(), "/topics/cap/");
+
+        // Open redirect rule `/evil` -> `https://evil.example/phish` is ignored -> falls through to 404
+        let r_evil = app
+            .clone()
+            .oneshot(Request::get("/evil").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_evil.status(), StatusCode::NOT_FOUND);
+
+        // 6. Direct destination fast-path GET with $1/$2 rewrite + POST with csrfProtection:false
+        let r_dest = app
+            .clone()
+            .oneshot(
+                Request::get("/tutorials/cap-intro.model.json?v=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dest.status(), StatusCode::OK);
+        assert_eq!(
+            &r_dest.into_body().collect().await.unwrap().to_bytes()[..],
+            br#"{"slug":"cap-intro"}"#
+        );
+
+        let r_mcp = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp/search")
+                    .body(Body::from(r#"{"q":"cap"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mcp.status(), StatusCode::OK);
+
+        // 7. Fail-closed delegation to Node: xsuaa route, /login, and CSRF-protected POST
+        let r_admin = app
+            .clone()
+            .oneshot(
+                Request::get("/admin-ui/dashboard.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_admin.status(), StatusCode::FOUND);
+        assert_eq!(
+            r_admin.headers().get(LOCATION).unwrap(),
+            "https://uaa.example/oauth/authorize"
+        );
+
+        let r_login = app
+            .clone()
+            .oneshot(Request::get("/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_login.status(), StatusCode::FOUND);
+
+        let r_csrf_post = app
+            .clone()
+            .oneshot(
+                Request::post("/tutorials/cap-intro.model.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_csrf_post.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            &r_csrf_post.into_body().collect().await.unwrap().to_bytes()[..],
+            b"csrf-checked-by-node"
+        );
+    }
+}

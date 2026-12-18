@@ -1,0 +1,35 @@
+[package]
+name = "sap-btp-xssec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SAP BTP JWT authentication and authorization for XSUAA, IAS (SAP Cloud Identity Services), and hybrid deployments with Axum/Tower middleware"
+keywords = ["sap", "btp", "xsuaa", "ias", "jwt"]
+categories = ["authentication", "web-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+jsonwebtoken.workspace = true
+moka.workspace = true
+reqwest.workspace = true
+sap-btp-env.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tower.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+rand.workspace = true
+rsa.workspace = true
+tokio.workspace = true
+wiremock.workspace = true

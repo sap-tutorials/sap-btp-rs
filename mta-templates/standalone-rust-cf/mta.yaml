@@ -1,0 +1,113 @@
+# Reusable MTA template for deploying a pure-Rust application to SAP BTP Cloud Foundry
+# using a static musl binary and `binary_buildpack`.
+#
+# Static `x86_64-unknown-linux-musl` binaries have zero glibc dependency and run identically
+# on both `cflinuxfs4` and `cflinuxfs5` stacks (as well as distroless/scratch Kyma containers).
+#
+# Replace `<my-rust-app>` with your Cargo package / binary name before running `mbt build`.
+
+_schema-version: "3.3.0"
+ID: my-rust-btp-app
+version: 0.1.0
+description: "Standalone pure-Rust SAP BTP Cloud Foundry application (static musl binary)"
+
+parameters:
+  enable-parallel-deployments: true
+
+modules:
+  - name: my-rust-app
+    type: custom
+    path: .
+    parameters:
+      buildpack: binary_buildpack
+      # Works identically on `cflinuxfs4` and `cflinuxfs5` because the musl binary is statically linked.
+      stack: cflinuxfs5
+      memory: 64M
+      disk-quota: 128M
+      instances: 1
+      # chmod +x handles Windows-built .mtar archives (which strip POSIX execute bits);
+      # exec replaces bash so the Rust binary runs as PID 1 and receives SIGTERM directly.
+      command: chmod +x ./my-rust-app && exec ./my-rust-app
+      health-check-type: http
+      health-check-http-endpoint: /health/ready
+      health-check-invocation-timeout: 5
+      readiness-health-check-type: http
+      readiness-health-check-http-endpoint: /health/ready
+    properties:
+      RUST_LOG: "my_rust_app=info,sap_btp_env=info"
+      LOG_FORMAT: json
+    provides:
+      - name: rust-api
+        properties:
+          srv-url: ${default-url}
+    build-parameters:
+      builder: custom
+      commands:
+        # Uses cargo-zigbuild for seamless macOS/Windows/Linux cross-compilation when installed,
+        # falling back to native Linux `cargo build --target x86_64-unknown-linux-musl`.
+        - 'bash -c "set -e; if command -v cargo-zigbuild >/dev/null 2>&1; then cargo zigbuild --release --target x86_64-unknown-linux-musl --bin my-rust-app; else cargo build --release --target x86_64-unknown-linux-musl --bin my-rust-app; fi"'
+        - mkdir -p dist
+        - cp target/x86_64-unknown-linux-musl/release/my-rust-app dist/my-rust-app
+        - printf 'web: ./my-rust-app\n' > dist/Procfile
+        - chmod +x dist/my-rust-app
+      build-result: dist
+    requires:
+      # Uncomment the BTP services your application binds to:
+      # - name: my-hana
+      # - name: my-xsuaa
+      # - name: my-identity
+      # - name: my-credstore
+      # - name: my-destination
+      # - name: my-connectivity
+      # - name: my-cloud-logging
+
+resources: []
+  # ---------------------------------------------------------------------------
+  # Option A: Adopt existing BTP service instances in the target CF space
+  # (set `optional: true` if a binding is not guaranteed in every space).
+  # ---------------------------------------------------------------------------
+  # - name: my-hana
+  #   type: org.cloudfoundry.existing-service
+  #   optional: true
+  #   parameters:
+  #     service-name: my-hana-instance
+  #
+  # - name: my-credstore
+  #   type: org.cloudfoundry.existing-service
+  #   optional: true
+  #   parameters:
+  #     service-name: my-credstore-instance
+  #
+  # - name: my-cloud-logging
+  #   type: org.cloudfoundry.existing-service
+  #   optional: true
+  #   parameters:
+  #     service-name: my-cloud-logging-instance
+
+  # ---------------------------------------------------------------------------
+  # Option B: Provision managed BTP service instances as part of this MTA.
+  # ---------------------------------------------------------------------------
+  # - name: my-xsuaa
+  #   type: org.cloudfoundry.managed-service
+  #   parameters:
+  #     service: xsuaa
+  #     service-plan: application
+  #     path: ./xs-security.json
+  #
+  # - name: my-identity
+  #   type: org.cloudfoundry.managed-service
+  #   parameters:
+  #     service: identity
+  #     service-plan: application
+  #
+  # - name: my-destination
+  #   type: org.cloudfoundry.managed-service
+  #   parameters:
+  #     service: destination
+  #     service-plan: lite
+  #
+  # - name: my-connectivity
+  #   type: org.cloudfoundry.managed-service
+  #   parameters:
+  #     service: connectivity
+  #     service-plan: lite

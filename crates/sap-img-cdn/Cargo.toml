@@ -1,0 +1,41 @@
+[package]
+name = "sap-img-cdn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SSRF-hardened image optimization proxy (/img-cdn) with SIMD Lanczos3 resizing, WebP conversion, single-flight byte caching, and store-first fail-open origin fetching"
+keywords = ["sap", "btp", "image", "cdn", "webp"]
+categories = ["web-programming::http-server", "multimedia::images"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Enable C-backed libwebp for near-lossless PNG and lossy sharp-YUV JPEG WebP encoding.
+lossy-webp = ["dep:webp"]
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+fast_image_resize.workspace = true
+http.workspace = true
+image.workspace = true
+moka.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+sap-btp-env.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+webp = { workspace = true, optional = true }
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
+wiremock.workspace = true

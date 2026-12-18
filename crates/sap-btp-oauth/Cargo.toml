@@ -1,0 +1,29 @@
+[package]
+name = "sap-btp-oauth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Shared SAP BTP OAuth2 token client with X.509 mTLS, client-secret, JWT-bearer exchange, and cached token refresh"
+keywords = ["sap", "btp", "oauth2", "xsuaa", "mtls"]
+categories = ["authentication", "web-programming::http-client"]
+
+[lints]
+workspace = true
+
+[dependencies]
+moka.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+sap-btp-env.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true

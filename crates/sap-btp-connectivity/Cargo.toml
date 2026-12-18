@@ -1,0 +1,26 @@
+[package]
+name = "sap-btp-connectivity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SAP BTP Connectivity Service client for Cloud Connector on-premise HTTP proxy and SOCKS5 0x80 TCP tunneling"
+keywords = ["sap", "btp", "connectivity", "cloud-connector", "socks5"]
+categories = ["network-programming", "web-programming::http-client"]
+
+[lints]
+workspace = true
+
+[dependencies]
+reqwest.workspace = true
+sap-btp-env.workspace = true
+sap-btp-oauth.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+wiremock.workspace = true

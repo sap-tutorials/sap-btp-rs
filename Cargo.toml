@@ -1,0 +1,115 @@
+[workspace]
+resolver = "3"
+members = [
+    # Phase 1 — SAP BTP Cloud Foundry SDK
+    "crates/sap-btp-env",
+    "crates/sap-btp-oauth",
+    "crates/sap-btp-credstore",
+    "crates/sap-btp-xssec",
+    "crates/sap-btp-destination",
+    "crates/sap-btp-connectivity",
+    "crates/sap-btp-observability",
+    "crates/sap-btp-services",
+    "crates/sap-hdbhelper-pool",
+    "examples/btp-cf-canary",
+
+    # Phase 2a — Hybrid Rust AppRouter + /img-cdn Wrapper
+    "crates/sap-img-cdn",
+    "crates/sap-xs-router",
+    "bins/sap-approuter-rs",
+
+    # Phase 3 — Hybrid Rust CAP Edge + Security/AST Guardrails
+    "crates/sap-cap-edge",
+    "crates/sap-cap-guardrails",
+    "bins/sap-cap-edge-rs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+authors = ["Thomas Jung"]
+repository = "https://github.com/sap-tutorials/sap-btp-rs"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal workspace crates
+sap-btp-env = { version = "0.1.0", path = "crates/sap-btp-env" }
+sap-btp-oauth = { version = "0.1.0", path = "crates/sap-btp-oauth" }
+sap-btp-credstore = { version = "0.1.0", path = "crates/sap-btp-credstore" }
+sap-btp-xssec = { version = "0.1.0", path = "crates/sap-btp-xssec" }
+sap-btp-observability = { version = "0.1.0", path = "crates/sap-btp-observability" }
+sap-hdbhelper-pool = { version = "0.1.0", path = "crates/sap-hdbhelper-pool" }
+sap-img-cdn = { version = "0.1.0", path = "crates/sap-img-cdn" }
+sap-xs-router = { version = "0.1.0", path = "crates/sap-xs-router" }
+sap-cap-edge = { version = "0.1.0", path = "crates/sap-cap-edge" }
+
+# SAP HANA driver helper (published on crates.io)
+sap-hdbhelper-rs = "1.0.3"
+
+# Async runtime & HTTP stack
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+tower = { version = "0.5", features = ["util", "timeout"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json", "http2", "gzip", "stream", "socks"] }
+
+# TLS & Crypto (pure Rust / ring — zero OpenSSL or CMake dependency)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+aes-gcm = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Caching, pooling, rate limiting, compression
+deadpool = { version = "0.12", features = ["managed", "rt_tokio_1"] }
+moka = { version = "0.12", features = ["future"] }
+governor = "0.10"
+flate2 = "1.1"
+
+# Image processing (Phase 2a /img-cdn)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+fast_image_resize = { version = "6", features = ["image"] }
+webp = "0.3"
+
+# SQL & SPARQL AST guards (Phase 3b)
+sqlparser = "0.64"
+spargebra = "0.4"
+
+# Serialization, errors, CLI, utilities
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+url = "2.5"
+regex = "1.11"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+toml = "0.8"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+
+# Testing
+tempfile = "3"
+wiremock = "0.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

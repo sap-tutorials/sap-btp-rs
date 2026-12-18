@@ -1,0 +1,30 @@
+[package]
+name = "sap-btp-services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Typed async clients for SAP BTP platform services: Audit Log v2 and Malware Scanning Service"
+keywords = ["sap", "btp", "audit-log", "malware-scanner", "cloudfoundry"]
+categories = ["api-bindings", "web-programming::http-client"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+sap-btp-env.workspace = true
+sap-btp-oauth.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+wiremock.workspace = true

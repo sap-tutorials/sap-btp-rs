@@ -1,0 +1,23 @@
+{
+  "name": "@sap-tutorials/cap-edge-rs-darwin-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt macOS x64 (Intel) binary for @sap-tutorials/cap-edge-rs",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sap-tutorials/sap-btp-rs.git",
+    "directory": "npm/cap-edge-rs/platforms/darwin-x64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

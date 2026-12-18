@@ -1,0 +1,30 @@
+[package]
+name = "sap-cap-edge-rs"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Drop-in Rust CAP data-plane edge accelerator binary (zero-gunzip HANA BLOB fast-path, pre-V8 rate limiting & load shedding, and cds-serve supervisor)"
+
+[[bin]]
+name = "cap-edge-rs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+sap-btp-env.workspace = true
+sap-btp-observability.workspace = true
+sap-cap-edge.workspace = true
+sap-hdbhelper-pool.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,254 @@
+name: Release Prebuilt npm Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Prebuilt npm wrapper package to build and publish (Phase 2/3)"
+        required: true
+        type: choice
+        options:
+          - approuter-rs
+          - cap-edge-rs
+      version:
+        description: "Semantic version to release (e.g. 0.1.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build all targets and run npm publish --dry-run without publishing"
+        required: false
+        default: true
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate Inputs & Package Presence
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Validate version and package layout
+        run: |
+          if ! echo "${{ inputs.version }}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Version must be in semver format (e.g. 0.1.0)"
+            exit 1
+          fi
+          PKG_DIR="packages/${{ inputs.package }}"
+          if [ ! -d "$PKG_DIR" ]; then
+            echo "::error::Package directory '$PKG_DIR' does not exist yet (scheduled for Phase 2/3)."
+            exit 1
+          fi
+
+  build:
+    name: Build ${{ inputs.package }} (${{ matrix.target }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            npm_suffix: linux-x64-musl
+            ext: ""
+            use_zigbuild: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            npm_suffix: linux-arm64-musl
+            ext: ""
+            use_zigbuild: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            npm_suffix: win32-x64-msvc
+            ext: ".exe"
+            use_zigbuild: false
+          - target: aarch64-apple-darwin
+            os: macos-14
+            npm_suffix: darwin-arm64
+            ext: ""
+            use_zigbuild: false
+          - target: x86_64-apple-darwin
+            os: macos-14
+            npm_suffix: darwin-x64
+            ext: ""
+            use_zigbuild: false
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Setup Zig (Linux musl cross-compilation)
+        if: ${{ matrix.use_zigbuild }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
+        if: ${{ matrix.use_zigbuild }}
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: npm-bin-${{ inputs.package }}-${{ matrix.target }}
+
+      - name: Build release binary (cargo-zigbuild)
+        if: ${{ matrix.use_zigbuild }}
+        run: cargo zigbuild --release --target ${{ matrix.target }} --bin ${{ inputs.package }}
+
+      - name: Build release binary (cargo)
+        if: ${{ !matrix.use_zigbuild }}
+        run: cargo build --release --target ${{ matrix.target }} --bin ${{ inputs.package }}
+
+      - name: Stage binary and SHA-256 checksum
+        shell: bash
+        run: |
+          mkdir -p staging
+          BIN_NAME="${{ inputs.package }}${{ matrix.ext }}"
+          SRC="target/${{ matrix.target }}/release/${BIN_NAME}"
+          DST="staging/${BIN_NAME}"
+          cp "$SRC" "$DST"
+          if [ -z "${{ matrix.ext }}" ]; then
+            chmod +x "$DST"
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd staging && sha256sum "${BIN_NAME}" > "${{ matrix.npm_suffix }}.sha256")
+          else
+            (cd staging && shasum -a 256 "${BIN_NAME}" > "${{ matrix.npm_suffix }}.sha256")
+          fi
+          ls -lh staging/
+
+      - name: Upload platform binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ inputs.package }}-${{ matrix.npm_suffix }}
+          path: staging/
+          retention-days: 7
+
+  publish:
+    name: Publish @sap-tutorials/${{ inputs.package }} to npm
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download all platform binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-${{ inputs.package }}-*
+          path: artifacts
+
+      - name: Stage binaries into npm platform packages and sync versions
+        run: |
+          PKG="${{ inputs.package }}"
+          VER="${{ inputs.version }}"
+          PKG_DIR="packages/${PKG}"
+          PLATFORMS=(
+            "linux-x64-musl:"
+            "linux-arm64-musl:"
+            "win32-x64-msvc:.exe"
+            "darwin-arm64:"
+            "darwin-x64:"
+          )
+
+          mkdir -p release-assets
+          : > release-assets/SHA256SUMS.txt
+
+          for entry in "${PLATFORMS[@]}"; do
+            SUFFIX="${entry%%:*}"
+            EXT="${entry##*:}"
+            BIN_NAME="${PKG}${EXT}"
+            ART_DIR="artifacts/bin-${PKG}-${SUFFIX}"
+            NPM_DIR="${PKG_DIR}/npm/${SUFFIX}"
+
+            mkdir -p "${NPM_DIR}/bin"
+            cp "${ART_DIR}/${BIN_NAME}" "${NPM_DIR}/bin/${BIN_NAME}"
+            if [ -z "$EXT" ]; then
+              chmod +x "${NPM_DIR}/bin/${BIN_NAME}"
+            fi
+
+            # Copy standalone asset for GitHub Release
+            cp "${ART_DIR}/${BIN_NAME}" "release-assets/${PKG}-${SUFFIX}${EXT}"
+            sha256sum "release-assets/${PKG}-${SUFFIX}${EXT}" >> release-assets/SHA256SUMS.txt
+
+            # Sync platform package.json version
+            node -e '
+              const fs = require("fs");
+              const p = process.argv[1];
+              const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+              pkg.version = process.argv[2];
+              fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+            ' "${NPM_DIR}/package.json" "$VER"
+          done
+
+          # Sync wrapper package.json version and optionalDependencies
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const ver = process.argv[2];
+            const scopePrefix = `@sap-tutorials/${process.argv[3]}-`;
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = ver;
+            if (pkg.optionalDependencies) {
+              for (const dep of Object.keys(pkg.optionalDependencies)) {
+                if (dep.startsWith(scopePrefix)) {
+                  pkg.optionalDependencies[dep] = ver;
+                }
+              }
+            }
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          ' "${PKG_DIR}/package.json" "$VER" "$PKG"
+
+      - name: Publish platform packages and wrapper to npm with provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          PKG="${{ inputs.package }}"
+          PKG_DIR="packages/${PKG}"
+          PLATFORMS=(
+            linux-x64-musl
+            linux-arm64-musl
+            win32-x64-msvc
+            darwin-arm64
+            darwin-x64
+          )
+
+          PUBLISH_ARGS=(--access public)
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            PUBLISH_ARGS+=(--dry-run)
+          else
+            PUBLISH_ARGS+=(--provenance)
+          fi
+
+          for suffix in "${PLATFORMS[@]}"; do
+            echo "::group::npm publish @sap-tutorials/${PKG}-${suffix}"
+            npm publish "${PUBLISH_ARGS[@]}" "${PKG_DIR}/npm/${suffix}"
+            echo "::endgroup::"
+          done
+
+          echo "::group::npm publish @sap-tutorials/${PKG}"
+          npm publish "${PUBLISH_ARGS[@]}" "${PKG_DIR}"
+          echo "::endgroup::"
+
+      - name: Create GitHub Release with standalone binaries
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.package }}/v${{ inputs.version }}"
+          gh release create "$TAG" release-assets/* \
+            --title "@sap-tutorials/${{ inputs.package }} v${{ inputs.version }}" \
+            --notes "Prebuilt cross-platform binaries and npm wrapper release for \`@sap-tutorials/${{ inputs.package }}\` v${{ inputs.version }}."

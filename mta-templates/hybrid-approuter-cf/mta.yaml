@@ -1,0 +1,110 @@
+# Phase 2 Preview Template: Hybrid Node.js + Rust AppRouter (`@sap-tutorials/approuter-rs`)
+#
+# Delivery pattern:
+#   The CF AppRouter module keeps `nodejs_buildpack` and installs `@sap-tutorials/approuter-rs`
+#   alongside `@sap/approuter` in `package.json`. npm automatically installs the matching
+#   prebuilt optional platform package (e.g. `@sap-tutorials/approuter-rs-linux-x64-musl` on CF,
+#   `darwin-arm64` / `win32-x64-msvc` for local dev).
+#
+# Instant kill-switch:
+#   Set `APPROUTER_RS_BYPASS=true` to fall back immediately to standard `@sap/approuter`
+#   without rebuilding or redeploying the MTA:
+#     cf set-env approuter APPROUTER_RS_BYPASS true && cf restart approuter
+#
+# NOTE: Preview template for Phase 2 (`@sap-tutorials/approuter-rs` is not yet published).
+
+_schema-version: "3.3.0"
+ID: hybrid-approuter-preview
+version: 0.1.0
+description: "Phase 2 preview MTA: Node.js AppRouter module accelerated by @sap-tutorials/approuter-rs"
+
+parameters:
+  enable-parallel-deployments: true
+
+modules:
+  - name: approuter
+    type: approuter.nodejs
+    path: app/router
+    parameters:
+      buildpack: nodejs_buildpack
+      stack: cflinuxfs5
+      # Reduced footprint compared to pure Node.js AppRouter under high concurrency;
+      # keep enough headroom (256M) so flipping APPROUTER_RS_BYPASS=true stays safe.
+      memory: 256M
+      disk-quota: 512M
+      instances: 2
+      health-check-type: http
+      health-check-http-endpoint: /health/ready
+    properties:
+      # Kill-switch: set to "true" to bypass the Rust binary and boot @sap/approuter directly.
+      APPROUTER_RS_BYPASS: "false"
+      RUST_LOG: "approuter_rs=info,sap_btp_xssec=info"
+      LOG_FORMAT: json
+      SESSION_TIMEOUT: 30
+      # Optional: expose an internal header in non-prod spaces to confirm which engine served the request.
+      APPROUTER_RS_ENGINE_HEADER: "true"
+    requires:
+      - name: srv-api
+        group: destinations
+        properties:
+          name: srv-api
+          url: ~{srv-url}
+          forwardAuthToken: true
+      - name: app-xsuaa
+      - name: app-identity
+      - name: app-destination
+      - name: app-cloud-logging
+      - name: app-redis
+
+  - name: srv
+    type: nodejs
+    path: gen/srv
+    parameters:
+      buildpack: nodejs_buildpack
+      stack: cflinuxfs5
+      memory: 512M
+      disk-quota: 1024M
+      instances: 1
+      health-check-type: http
+      health-check-http-endpoint: /health
+    provides:
+      - name: srv-api
+        properties:
+          srv-url: ${default-url}
+    requires:
+      - name: app-xsuaa
+      - name: app-identity
+      - name: app-destination
+      - name: app-cloud-logging
+
+resources:
+  - name: app-xsuaa
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-xsuaa
+
+  - name: app-identity
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-identity
+
+  - name: app-destination
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-destination
+
+  - name: app-cloud-logging
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-cloud-logging
+
+  # Optional Redis backing store for multi-instance AppRouter sessions.
+  - name: app-redis
+    type: org.cloudfoundry.existing-service
+    optional: true
+    parameters:
+      service-name: tutorials-redis

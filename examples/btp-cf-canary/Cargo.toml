@@ -1,0 +1,30 @@
+[package]
+name = "btp-cf-canary"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Cloud Foundry canary binary validating SAP BTP environment resolution, service bindings, health probes, and graceful shutdown"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+sap-btp-credstore.workspace = true
+sap-btp-env.workspace = true
+sap-btp-observability.workspace = true
+sap-btp-xssec.workspace = true
+sap-hdbhelper-pool.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http.workspace = true
+http-body-util.workspace = true
+tower.workspace = true

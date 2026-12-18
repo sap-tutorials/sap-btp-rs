@@ -1,0 +1,24 @@
+[package]
+name = "sap-cap-guardrails"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Enterprise security guardrails for SAP CAP, BTP, and AI runtimes: linear-time memory/prompt scanning, SQL SELECT-only AST validation, and SPARQL 1.1 read-only AST validation"
+keywords = ["sap", "btp", "guardrails", "sql", "sparql"]
+categories = ["web-programming", "parser-implementations"]
+
+[lints]
+workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+spargebra.workspace = true
+sqlparser = { workspace = true, features = ["visitor"] }
+
+[dev-dependencies]
+serde_json.workspace = true

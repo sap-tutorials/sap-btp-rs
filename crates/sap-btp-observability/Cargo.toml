@@ -1,0 +1,31 @@
+[package]
+name = "sap-btp-observability"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SAP BTP Cloud Logging structured JSON stdout initialization, Axum/Tower correlation-ID & W3C traceparent middleware, and OTLP binding configuration"
+keywords = ["sap", "btp", "observability", "tracing", "cloud-logging"]
+categories = ["development-tools::debugging", "web-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+http.workspace = true
+sap-btp-env.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tokio.workspace = true
+tower.workspace = true

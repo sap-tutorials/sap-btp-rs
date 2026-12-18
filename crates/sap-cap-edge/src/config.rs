@@ -23,6 +23,24 @@ pub const DEFAULT_LOAD_SHED_RETRY_AFTER_SECS: u64 = 5;
 /// Default HTTP `Cache-Control` header for served BLOB routes.
 pub const DEFAULT_CACHE_CONTROL: &str = "public, max-age=300, stale-while-revalidate=3600";
 
+/// Default HANA table used by CAP `cds-caching` (`store: "cds"`) for cross-instance coherence.
+pub const DEFAULT_COHERENCE_TABLE: &str = "CDS_CACHING_CACHE";
+
+/// Default key column on the coherence HANA table.
+pub const DEFAULT_COHERENCE_KEY_COLUMN: &str = "ID";
+
+/// Default value column on the coherence HANA table.
+pub const DEFAULT_COHERENCE_VALUE_COLUMN: &str = "VALUE";
+
+/// Default generation token key (matches `GEN_KEY` in `tutorials-ims` `content-cache-coherence.js`).
+pub const DEFAULT_COHERENCE_GENERATION_KEY: &str = "content-cache-generation";
+
+/// Default polling interval in seconds for the HANA generation poller.
+pub const DEFAULT_COHERENCE_POLL_INTERVAL_SECS: u64 = 5;
+
+/// Default HTTP webhook path for explicit cache invalidation.
+pub const DEFAULT_INVALIDATE_ENDPOINT: &str = "/_edge/invalidate";
+
 /// Top-level declarative configuration for the CAP data-plane edge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapEdgeConfig {
@@ -49,6 +67,10 @@ pub struct CapEdgeConfig {
     /// Pre-V8 per-IP rate limit rules applied before proxying to Node.js / CAP.
     #[serde(default)]
     pub rate_limits: Vec<RateLimitRule>,
+
+    /// Cross-instance cache-generation coherence (HANA poller + `POST /_edge/invalidate` webhook).
+    #[serde(default)]
+    pub coherence: CoherenceConfig,
 }
 
 impl Default for CapEdgeConfig {
@@ -60,6 +82,7 @@ impl Default for CapEdgeConfig {
             max_concurrent_db_reads: DEFAULT_MAX_CONCURRENT_DB_READS,
             load_shed_retry_after_secs: DEFAULT_LOAD_SHED_RETRY_AFTER_SECS,
             rate_limits: Vec::new(),
+            coherence: CoherenceConfig::default(),
         }
     }
 }
@@ -78,7 +101,7 @@ impl CapEdgeConfig {
         Self::from_toml_str(&raw)
     }
 
-    /// Validate all routes, SQL identifiers, concurrency limits, and rate-limit rules.
+    /// Validate all routes, SQL identifiers, concurrency limits, coherence settings, and rate-limit rules.
     pub fn validate(&self) -> Result<()> {
         if self.max_concurrent_db_reads == 0 {
             return Err(CapEdgeError::Config(
@@ -93,6 +116,8 @@ impl CapEdgeConfig {
         for rule in &self.rate_limits {
             rule.validate()?;
         }
+
+        self.coherence.validate()?;
 
         Ok(())
     }
@@ -153,11 +178,29 @@ pub struct BlobRouteConfig {
     /// (default `"public, max-age=300, stale-while-revalidate=3600"`).
     #[serde(default = "default_cache_control")]
     pub cache_control: String,
+
+    /// Optional HANA visibility metadata table joined in a single roundtrip to guard
+    /// restricted / role-gated content (e.g. `"COM_SAP_DEVELOPERS_IMS_TUTORIALS"`).
+    #[serde(default)]
+    pub visibility_table: Option<String>,
+
+    /// Join key column on `visibility_table` matched against `key_column` (default `"SLUG"`).
+    #[serde(default = "default_visibility_key_column")]
+    pub visibility_key_column: String,
+
+    /// Visibility status column on `visibility_table` (default `"VISIBILITY"`).
+    #[serde(default = "default_visibility_column")]
+    pub visibility_column: String,
+
+    /// Visibility values (matched case-insensitively) that bypass the public edge cache
+    /// and forward directly to CAP `cds-serve` (default `["ROLE_GATED"]`).
+    #[serde(default = "default_bypass_visibility_values")]
+    pub bypass_visibility_values: Vec<String>,
 }
 
 impl BlobRouteConfig {
     /// Construct a new [`BlobRouteConfig`] with sensible defaults for column names,
-    /// gzip storage, canonical redirect, and cache control.
+    /// gzip storage, canonical redirect, visibility guard, and cache control.
     #[must_use]
     pub fn new(path_prefix: impl Into<String>, table: impl Into<String>) -> Self {
         Self {
@@ -173,6 +216,10 @@ impl BlobRouteConfig {
             lowercase_canonical_redirect: true,
             passthrough_prefixes: Vec::new(),
             cache_control: default_cache_control(),
+            visibility_table: None,
+            visibility_key_column: default_visibility_key_column(),
+            visibility_column: default_visibility_column(),
+            bypass_visibility_values: default_bypass_visibility_values(),
         }
     }
 
@@ -200,7 +247,24 @@ impl BlobRouteConfig {
         validate_sql_identifier("blob_column", &self.blob_column)?;
         validate_sql_identifier("hash_column", &self.hash_column)?;
         validate_sql_identifier("mime_column", &self.mime_column)?;
+        if let Some(vis_table) = &self.visibility_table {
+            validate_table_identifier("visibility_table", vis_table)?;
+        }
+        validate_sql_identifier("visibility_key_column", &self.visibility_key_column)?;
+        validate_sql_identifier("visibility_column", &self.visibility_column)?;
         Ok(())
+    }
+
+    /// Return `true` if `visibility` matches (case-insensitively) any configured
+    /// [`Self::bypass_visibility_values`] entry.
+    #[must_use]
+    pub fn should_bypass_visibility(&self, visibility: Option<&str>) -> bool {
+        let Some(vis) = visibility.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.bypass_visibility_values
+            .iter()
+            .any(|blocked| blocked.trim().eq_ignore_ascii_case(vis))
     }
 
     /// Return the path prefix normalized to always end with `'/'`.
@@ -299,6 +363,107 @@ impl RateLimitRule {
     }
 }
 
+/// Cross-instance cache-generation coherence configuration (`[coherence]`).
+///
+/// Mirrors `tutorials-ims` `content-cache-coherence.js` (`#1621`): polls a shared
+/// generation token stored in HANA (by CAP `cds-caching`) and/or exposes an authenticated
+/// or loopback-restricted `POST /_edge/invalidate` webhook for instant cache flushes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoherenceConfig {
+    /// Enable the background HANA generation poller (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Shared HANA table holding the generation token (default `"CDS_CACHING_CACHE"`).
+    #[serde(default = "default_coherence_table")]
+    pub table: String,
+
+    /// Key column on `table` (default `"ID"`).
+    #[serde(default = "default_coherence_key_column")]
+    pub key_column: String,
+
+    /// Value column on `table` (default `"VALUE"`).
+    #[serde(default = "default_coherence_value_column")]
+    pub value_column: String,
+
+    /// Row key storing the generation token (default `"content-cache-generation"`).
+    #[serde(default = "default_coherence_generation_key")]
+    pub generation_key: String,
+
+    /// Polling interval in seconds when `enabled` is `true` (default `5`).
+    #[serde(default = "default_coherence_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+
+    /// Optional HTTP `POST` endpoint path for explicit invalidation
+    /// (default `Some("/_edge/invalidate")`). Set to `""` or `None` to disable.
+    #[serde(default = "default_invalidate_endpoint")]
+    pub invalidate_endpoint: Option<String>,
+
+    /// Optional environment variable name holding a shared bearer token for
+    /// `POST /_edge/invalidate`. When unset (or empty), the endpoint is restricted
+    /// to direct loopback (`127.0.0.1` / `::1`) callers only.
+    #[serde(default)]
+    pub invalidate_token_env: Option<String>,
+}
+
+impl Default for CoherenceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            table: default_coherence_table(),
+            key_column: default_coherence_key_column(),
+            value_column: default_coherence_value_column(),
+            generation_key: default_coherence_generation_key(),
+            poll_interval_secs: default_coherence_poll_interval_secs(),
+            invalidate_endpoint: default_invalidate_endpoint(),
+            invalidate_token_env: None,
+        }
+    }
+}
+
+impl CoherenceConfig {
+    /// Validate SQL identifiers, generation key, polling interval, and webhook path.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_identifiers()?;
+        if self.generation_key.trim().is_empty() || self.generation_key.contains('\0') {
+            return Err(CapEdgeError::Config(
+                "coherence.generation_key must be non-empty and free of NUL bytes".into(),
+            ));
+        }
+        if self.poll_interval_secs == 0 {
+            return Err(CapEdgeError::Config(
+                "coherence.poll_interval_secs must be greater than 0".into(),
+            ));
+        }
+        if let Some(ep) = &self.invalidate_endpoint {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty() && (!trimmed.starts_with('/') || trimmed.len() < 2) {
+                return Err(CapEdgeError::Config(format!(
+                    "coherence.invalidate_endpoint must start with '/' and be non-root: {ep:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate all SQL table and column identifiers on this coherence configuration.
+    pub fn validate_identifiers(&self) -> Result<()> {
+        validate_table_identifier("coherence.table", &self.table)?;
+        validate_sql_identifier("coherence.key_column", &self.key_column)?;
+        validate_sql_identifier("coherence.value_column", &self.value_column)?;
+        Ok(())
+    }
+
+    /// Return the normalized webhook path if enabled, or `None` when disabled/empty.
+    #[must_use]
+    pub fn normalized_invalidate_endpoint(&self) -> Option<&str> {
+        self.invalidate_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 const fn default_cache_max_bytes() -> u64 {
     DEFAULT_CACHE_MAX_BYTES
 }
@@ -339,6 +504,42 @@ fn default_cache_control() -> String {
     DEFAULT_CACHE_CONTROL.to_string()
 }
 
+fn default_visibility_key_column() -> String {
+    "SLUG".to_string()
+}
+
+fn default_visibility_column() -> String {
+    "VISIBILITY".to_string()
+}
+
+fn default_bypass_visibility_values() -> Vec<String> {
+    vec!["ROLE_GATED".to_string()]
+}
+
+fn default_coherence_table() -> String {
+    DEFAULT_COHERENCE_TABLE.to_string()
+}
+
+fn default_coherence_key_column() -> String {
+    DEFAULT_COHERENCE_KEY_COLUMN.to_string()
+}
+
+fn default_coherence_value_column() -> String {
+    DEFAULT_COHERENCE_VALUE_COLUMN.to_string()
+}
+
+fn default_coherence_generation_key() -> String {
+    DEFAULT_COHERENCE_GENERATION_KEY.to_string()
+}
+
+const fn default_coherence_poll_interval_secs() -> u64 {
+    DEFAULT_COHERENCE_POLL_INTERVAL_SECS
+}
+
+fn default_invalidate_endpoint() -> Option<String> {
+    Some(DEFAULT_INVALIDATE_ENDPOINT.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,6 +572,10 @@ burst = 20
         assert_eq!(route.blob_column, "CONTENT");
         assert_eq!(route.hash_column, "CONTENTHASH");
         assert_eq!(route.mime_column, "MIMETYPE");
+        assert_eq!(route.visibility_table, None);
+        assert_eq!(route.visibility_key_column, "SLUG");
+        assert_eq!(route.visibility_column, "VISIBILITY");
+        assert_eq!(route.bypass_visibility_values, vec!["ROLE_GATED"]);
         assert!(route.stored_gzip);
         assert!(route.lowercase_canonical_redirect);
         assert_eq!(route.cache_control, DEFAULT_CACHE_CONTROL);
@@ -387,16 +592,117 @@ burst = 20
         assert!(!route.is_passthrough("cap-intro"));
         assert_eq!(cfg.rate_limits.len(), 1);
         assert_eq!(cfg.rate_limits[0].effective_burst(), 20);
+        assert!(!cfg.coherence.enabled);
+        assert_eq!(cfg.coherence.table, DEFAULT_COHERENCE_TABLE);
+        assert_eq!(cfg.coherence.key_column, DEFAULT_COHERENCE_KEY_COLUMN);
+        assert_eq!(cfg.coherence.value_column, DEFAULT_COHERENCE_VALUE_COLUMN);
+        assert_eq!(
+            cfg.coherence.generation_key,
+            DEFAULT_COHERENCE_GENERATION_KEY
+        );
+        assert_eq!(
+            cfg.coherence.poll_interval_secs,
+            DEFAULT_COHERENCE_POLL_INTERVAL_SECS
+        );
+        assert_eq!(
+            cfg.coherence.normalized_invalidate_endpoint(),
+            Some(DEFAULT_INVALIDATE_ENDPOINT)
+        );
+    }
+
+    #[test]
+    fn parses_visibility_guard_and_coherence_toml() {
+        let toml = r#"
+[[blob_routes]]
+path_prefix = "/content/tutorials/"
+table = "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT"
+visibility_table = "COM_SAP_DEVELOPERS_IMS_TUTORIALS"
+visibility_key_column = "SLUG"
+visibility_column = "VISIBILITY"
+bypass_visibility_values = ["ROLE_GATED", "INTERNAL"]
+
+[coherence]
+enabled = true
+table = "MY_SCHEMA.CDS_CACHING_CACHE"
+key_column = "ID"
+value_column = "VALUE"
+generation_key = "content-cache-generation"
+poll_interval_secs = 3
+invalidate_endpoint = "/_edge/invalidate"
+invalidate_token_env = "EDGE_INVALIDATE_TOKEN"
+"#;
+        let cfg = CapEdgeConfig::from_toml_str(toml).expect("valid config");
+        let route = &cfg.blob_routes[0];
+        assert_eq!(
+            route.visibility_table.as_deref(),
+            Some("COM_SAP_DEVELOPERS_IMS_TUTORIALS")
+        );
+        assert!(route.should_bypass_visibility(Some("ROLE_GATED")));
+        assert!(route.should_bypass_visibility(Some("role_gated")));
+        assert!(route.should_bypass_visibility(Some("internal")));
+        assert!(!route.should_bypass_visibility(Some("PUBLIC")));
+        assert!(!route.should_bypass_visibility(None));
+
+        assert!(cfg.coherence.enabled);
+        assert_eq!(cfg.coherence.table, "MY_SCHEMA.CDS_CACHING_CACHE");
+        assert_eq!(cfg.coherence.poll_interval_secs, 3);
+        assert_eq!(
+            cfg.coherence.invalidate_token_env.as_deref(),
+            Some("EDGE_INVALIDATE_TOKEN")
+        );
     }
 
     #[test]
     fn rejects_sql_injection_in_toml_identifiers() {
-        let bad_toml = r#"
+        let bad_cases = [
+            r#"
 [[blob_routes]]
 path_prefix = "/content/tutorials/"
 table = "CONTENT; DROP TABLE USERS--"
-"#;
-        let err = CapEdgeConfig::from_toml_str(bad_toml).unwrap_err();
-        assert!(matches!(err, CapEdgeError::InvalidSqlIdentifier { .. }));
+"#,
+            r#"
+[[blob_routes]]
+path_prefix = "/content/tutorials/"
+table = "CONTENT_CURRENT"
+visibility_table = "TUTORIALS; DROP TABLE USERS--"
+"#,
+            r#"
+[[blob_routes]]
+path_prefix = "/content/tutorials/"
+table = "CONTENT_CURRENT"
+visibility_table = "TUTORIALS"
+visibility_key_column = "SLUG OR 1=1"
+"#,
+            r#"
+[[blob_routes]]
+path_prefix = "/content/tutorials/"
+table = "CONTENT_CURRENT"
+visibility_table = "TUTORIALS"
+visibility_column = "VISIBILITY\"--"
+"#,
+            r#"
+[coherence]
+enabled = true
+table = "CDS_CACHING_CACHE; DELETE FROM USERS"
+"#,
+            r#"
+[coherence]
+enabled = true
+key_column = "ID; --"
+"#,
+            r#"
+[coherence]
+enabled = true
+value_column = "VALUE' OR '1'='1"
+"#,
+        ];
+
+        for bad_toml in bad_cases {
+            let err = CapEdgeConfig::from_toml_str(bad_toml).unwrap_err();
+            assert!(
+                matches!(err, CapEdgeError::InvalidSqlIdentifier { .. }),
+                "expected InvalidSqlIdentifier for:\n{bad_toml}\ngot: {err:?}"
+            );
+        }
     }
 }

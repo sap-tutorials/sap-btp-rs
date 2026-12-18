@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
@@ -173,15 +173,60 @@ impl HitCounter {
     {
         let mut map = HashMap::new();
         for id in ids {
-            map.insert(id.into(), AtomicU64::new(0));
+            let id = id.into();
+            if !id.is_empty() {
+                map.insert(id, AtomicU64::new(0));
+            }
         }
         Self {
             counts: RwLock::new(map),
         }
     }
 
-    /// Atomically increment the hit count for `id`.
+    /// Pre-seed any previously unseen rule IDs without disturbing existing pending counts.
+    ///
+    /// Called during hot-reloads so newly loaded redirect rules stay on the fast shared-read
+    /// path in [`HitCounter::bump`] while preserving all unflushed hits across swaps.
+    pub fn ensure_ids<I, S>(&self, ids: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let candidates: Vec<String> = ids
+            .into_iter()
+            .map(Into::into)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let missing: Vec<String> = {
+            let guard = self
+                .counts
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            candidates
+                .into_iter()
+                .filter(|id| !guard.contains_key(id))
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .counts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for id in missing {
+            guard.entry(id).or_insert_with(|| AtomicU64::new(0));
+        }
+    }
+
+    /// Atomically increment the hit count for `id` (no-op if `id` is empty).
     pub fn bump(&self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
         if let Ok(guard) = self.counts.read()
             && let Some(counter) = guard.get(id)
         {
@@ -383,7 +428,7 @@ pub struct RedirectEngine {
     regex_rules: Vec<CompiledRegexRule>,
     allowed_origins: Vec<ParsedOrigin>,
     static_dirs: StaticDirIndex,
-    hits: HitCounter,
+    hits: Arc<HitCounter>,
 }
 
 impl RedirectEngine {
@@ -393,6 +438,18 @@ impl RedirectEngine {
         rules: Vec<RedirectRule>,
         allowed_origins: Vec<String>,
         static_dirs: StaticDirIndex,
+    ) -> Result<Self> {
+        let hits = Arc::new(HitCounter::default());
+        Self::with_shared_hits(rules, allowed_origins, static_dirs, hits)
+    }
+
+    /// Compile redirect rules reusing an existing shared [`HitCounter`] so pending hit
+    /// telemetry survives hot-reloads without losing counts.
+    pub fn with_shared_hits(
+        rules: Vec<RedirectRule>,
+        allowed_origins: Vec<String>,
+        static_dirs: StaticDirIndex,
+        hits: Arc<HitCounter>,
     ) -> Result<Self> {
         let parsed_origins: Vec<ParsedOrigin> = allowed_origins
             .iter()
@@ -455,14 +512,28 @@ impl RedirectEngine {
             }
         })?;
 
+        hits.ensure_ids(rule_ids);
+
         Ok(Self {
             exact_rules,
             regex_set,
             regex_rules,
             allowed_origins: parsed_origins,
             static_dirs,
-            hits: HitCounter::with_ids(rule_ids),
+            hits,
         })
+    }
+
+    /// Number of active compiled redirect rules (exact + regex).
+    #[must_use]
+    pub fn rule_count(&self) -> usize {
+        self.exact_rules.len() + self.regex_rules.len()
+    }
+
+    /// Access the underlying shared [`HitCounter`].
+    #[must_use]
+    pub fn hits(&self) -> &Arc<HitCounter> {
+        &self.hits
     }
 
     /// Resolve a redirect for `path_and_query`.

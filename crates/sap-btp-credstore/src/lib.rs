@@ -21,7 +21,7 @@ use base64::engine::general_purpose::STANDARD;
 use moka::future::Cache;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, Response, StatusCode};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use sap_btp_oauth::build_http_client;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -178,8 +178,8 @@ pub struct CredStoreClient {
     is_mtls: bool,
     auth_header: SecretString,
     http: Client,
-    client_private_key: Arc<RsaPrivateKey>,
-    server_public_key: Option<Arc<RsaPublicKey>>,
+    client_private_key: Arc<PrivateKey>,
+    server_public_key: Option<Arc<PublicKey>>,
     cache: Option<Cache<CacheKey, SecretRecord>>,
 }
 

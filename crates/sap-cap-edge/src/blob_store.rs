@@ -17,7 +17,19 @@ use crate::error::{CapEdgeError, Result};
 pub const MAX_SQL_IDENTIFIER_LEN: usize = 128;
 
 /// Boxed future returned by [`BlobStore::fetch`].
-pub type BlobFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<StoredBlob>>> + Send + 'a>>;
+pub type BlobFuture<'a> = Pin<Box<dyn Future<Output = Result<BlobLookup>> + Send + 'a>>;
+
+/// Result of a [`BlobStore::fetch`] lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobLookup {
+    /// BLOB found and eligible for public edge serving and off-heap caching.
+    Hit(StoredBlob),
+    /// No BLOB row found in primary (or fallback) table; fall through to CAP `cds-serve`.
+    Miss,
+    /// Row exists, but its visibility value matches `bypass_visibility_values`
+    /// (e.g. `ROLE_GATED`); MUST NOT be cached publicly and MUST forward directly to CAP.
+    BypassToUpstream,
+}
 
 /// A BLOB entry loaded from a [`BlobStore`] and stored in the off-heap coherence cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +50,10 @@ pub struct StoredBlob {
 pub trait BlobStore: Send + Sync {
     /// Fetch a BLOB for `route` and canonical `key`.
     ///
-    /// Returning `Ok(None)` signals a soft miss so the edge falls through cleanly
+    /// Returning [`BlobLookup::Miss`] signals a soft miss so the edge falls through cleanly
     /// to CAP `cds-serve` (for custom 404 pages, slug-rename redirects, or SSR).
+    /// Returning [`BlobLookup::BypassToUpstream`] signals restricted / role-gated content that
+    /// must never enter the public edge cache and must be forwarded directly to CAP `cds-serve`.
     fn fetch<'a>(&'a self, route: &'a BlobRouteConfig, key: &'a str) -> BlobFuture<'a>;
 }
 
@@ -123,10 +137,9 @@ pub fn quote_table_identifier(kind: &'static str, table: &str) -> Result<String>
 
 /// SAP HANA [`BlobStore`] wrapping [`sap_hdbhelper_pool::HanaPool`].
 ///
-/// Implements the two-query HANA LOB-locator pattern:
-/// 1. Reads metadata (`hash_column`, `mime_column`) without touching the LOB column.
-/// 2. Reads the `blob_column` in a separate `SELECT TOP 1` statement and materializes the
-///    async BLOB stream directly into `Bytes` without intermediate JSON conversion.
+/// Uses a single-roundtrip `SELECT TOP 1` query (with an optional single-roundtrip
+/// `LEFT JOIN` against `visibility_table` when configured) and materializes the
+/// async BLOB stream directly into `Bytes` without intermediate JSON conversion.
 ///
 /// Supports seamless primary `table` → optional `fallback_table` resolution.
 #[derive(Clone)]
@@ -147,26 +160,18 @@ impl HanaBlobStore {
         &self.pool
     }
 
-    async fn fetch_from_table(
-        conn: &sap_hdbhelper_pool::PooledHana,
+    /// Build the single-roundtrip HANA SQL query for fetching a BLOB (with optional visibility `LEFT JOIN`).
+    pub(crate) fn build_fetch_sql(
         table: &str,
         route: &BlobRouteConfig,
         key: &str,
         order_by_column: Option<&str>,
-    ) -> Result<Option<StoredBlob>> {
+    ) -> Result<String> {
         let q_table = quote_table_identifier("table", table)?;
         let q_key = quote_sql_identifier("key_column", &route.key_column)?;
         let q_hash = quote_sql_identifier("hash_column", &route.hash_column)?;
         let q_mime = quote_sql_identifier("mime_column", &route.mime_column)?;
         let q_blob = quote_sql_identifier("blob_column", &route.blob_column)?;
-
-        let order_clause = match order_by_column {
-            Some(col) => {
-                let q_order = quote_sql_identifier("fallback_version_column", col)?;
-                format!(" ORDER BY {q_order} DESC")
-            }
-            None => String::new(),
-        };
 
         if key.contains('\0') {
             return Err(CapEdgeError::InvalidSqlIdentifier {
@@ -176,13 +181,51 @@ impl HanaBlobStore {
         }
         let escaped_key = key.replace('\'', "''");
 
-        // Single-roundtrip fetch: retrieves contentHash, mimeType, and the gzipped BLOB in ONE
-        // HANA network roundtrip (1 roundtrip vs. 4 for prepare+execute x2). Combined with the
-        // 2 MiB LOB read length configured by `sap-hdbhelper-pool`, cold BLOB misses transfer in
-        // a single packet without separate metadata/LOB queries.
-        let sql = format!(
+        if let Some(vis_table) = &route.visibility_table {
+            let q_vis_table = quote_table_identifier("visibility_table", vis_table)?;
+            let q_vis_key =
+                quote_sql_identifier("visibility_key_column", &route.visibility_key_column)?;
+            let q_vis_col = quote_sql_identifier("visibility_column", &route.visibility_column)?;
+            let order_clause = match order_by_column {
+                Some(col) => {
+                    let q_order = quote_sql_identifier("fallback_version_column", col)?;
+                    format!(" ORDER BY c.{q_order} DESC")
+                }
+                None => String::new(),
+            };
+            return Ok(format!(
+                "SELECT TOP 1 c.{q_hash}, c.{q_mime}, c.{q_blob}, v.{q_vis_col} \
+                 FROM {q_table} AS c \
+                 LEFT JOIN {q_vis_table} AS v ON v.{q_vis_key} = c.{q_key} \
+                 WHERE c.{q_key} = '{escaped_key}'{order_clause}"
+            ));
+        }
+
+        let order_clause = match order_by_column {
+            Some(col) => {
+                let q_order = quote_sql_identifier("fallback_version_column", col)?;
+                format!(" ORDER BY {q_order} DESC")
+            }
+            None => String::new(),
+        };
+
+        Ok(format!(
             "SELECT TOP 1 {q_hash}, {q_mime}, {q_blob} FROM {q_table} WHERE {q_key} = '{escaped_key}'{order_clause}"
-        );
+        ))
+    }
+
+    async fn fetch_from_table(
+        conn: &sap_hdbhelper_pool::PooledHana,
+        table: &str,
+        route: &BlobRouteConfig,
+        key: &str,
+        order_by_column: Option<&str>,
+    ) -> Result<BlobLookup> {
+        let expect_visibility = route.visibility_table.is_some();
+        let sql = Self::build_fetch_sql(table, route, key, order_by_column)?;
+
+        // Single-roundtrip fetch: retrieves contentHash, mimeType, the gzipped BLOB, and
+        // (when configured) the visibility column in ONE HANA network roundtrip.
         let mut rs = conn
             .connection()
             .query(&sql)
@@ -194,28 +237,34 @@ impl HanaBlobStore {
             .await
             .map_err(|e| CapEdgeError::Database(e.to_string()))?
         else {
-            return Ok(None);
+            return Ok(BlobLookup::Miss);
         };
 
-        let (content_hash, mime_type, bytes_opt) = extract_combined_row(row).await?;
+        let extracted = extract_combined_row(row, route, expect_visibility).await?;
         drop(rs);
 
-        let Some(bytes) = bytes_opt else {
-            tracing::warn!(
-                table,
-                key,
-                "HANA BLOB column was NULL or empty; treating as soft miss"
-            );
-            return Ok(None);
-        };
-
-        Ok(Some(StoredBlob {
-            bytes: Bytes::from(bytes),
-            content_hash,
-            mime_type,
-            is_gzipped: route.stored_gzip,
-            source_label: "rust-edge-db",
-        }))
+        match extracted {
+            ExtractedRow::BypassToUpstream => Ok(BlobLookup::BypassToUpstream),
+            ExtractedRow::Blob {
+                content_hash,
+                mime_type,
+                bytes: Some(bytes),
+            } => Ok(BlobLookup::Hit(StoredBlob {
+                bytes: Bytes::from(bytes),
+                content_hash,
+                mime_type,
+                is_gzipped: route.stored_gzip,
+                source_label: "rust-edge-db",
+            })),
+            ExtractedRow::Blob { bytes: None, .. } => {
+                tracing::warn!(
+                    table,
+                    key,
+                    "HANA BLOB column was NULL or empty; treating as soft miss"
+                );
+                Ok(BlobLookup::Miss)
+            }
+        }
     }
 }
 
@@ -225,10 +274,10 @@ impl BlobStore for HanaBlobStore {
             route.validate_identifiers()?;
             let conn = self.pool.get().await?;
 
-            if let Some(blob) =
-                Self::fetch_from_table(&conn, &route.table, route, key, None).await?
-            {
-                return Ok(Some(blob));
+            match Self::fetch_from_table(&conn, &route.table, route, key, None).await? {
+                BlobLookup::Hit(blob) => return Ok(BlobLookup::Hit(blob)),
+                BlobLookup::BypassToUpstream => return Ok(BlobLookup::BypassToUpstream),
+                BlobLookup::Miss => {}
             }
 
             if let Some(fallback_table) = &route.fallback_table {
@@ -242,12 +291,25 @@ impl BlobStore for HanaBlobStore {
                 .await;
             }
 
-            Ok(None)
+            Ok(BlobLookup::Miss)
         })
     }
 }
 
-async fn extract_combined_row(row: Row) -> Result<(String, String, Option<Vec<u8>>)> {
+enum ExtractedRow {
+    BypassToUpstream,
+    Blob {
+        content_hash: String,
+        mime_type: String,
+        bytes: Option<Vec<u8>>,
+    },
+}
+
+async fn extract_combined_row(
+    row: Row,
+    route: &BlobRouteConfig,
+    expect_visibility: bool,
+) -> Result<ExtractedRow> {
     let mut iter = row.into_iter();
     let hash_val = iter
         .next()
@@ -259,6 +321,18 @@ async fn extract_combined_row(row: Row) -> Result<(String, String, Option<Vec<u8
         .next()
         .ok_or_else(|| CapEdgeError::Database("BLOB query returned fewer than 3 columns".into()))?;
 
+    if expect_visibility {
+        let vis_val = iter.next().ok_or_else(|| {
+            CapEdgeError::Database(
+                "visibility-guarded BLOB query returned fewer than 4 columns".into(),
+            )
+        })?;
+        let visibility = hdb_value_to_string(vis_val).await?;
+        if route.should_bypass_visibility(visibility.as_deref()) {
+            return Ok(ExtractedRow::BypassToUpstream);
+        }
+    }
+
     let content_hash = hdb_value_to_string(hash_val).await?.unwrap_or_default();
     let mime_type = hdb_value_to_string(mime_val)
         .await?
@@ -266,7 +340,11 @@ async fn extract_combined_row(row: Row) -> Result<(String, String, Option<Vec<u8
         .unwrap_or_else(|| "application/octet-stream".to_string());
     let bytes = hdb_value_to_blob(blob_val).await?;
 
-    Ok((content_hash, mime_type, bytes))
+    Ok(ExtractedRow::Blob {
+        content_hash,
+        mime_type,
+        bytes,
+    })
 }
 
 async fn hdb_value_to_blob(val: HdbValue<'_>) -> Result<Option<Vec<u8>>> {
@@ -303,7 +381,7 @@ async fn hdb_value_to_blob(val: HdbValue<'_>) -> Result<Option<Vec<u8>>> {
     }
 }
 
-async fn hdb_value_to_string(val: HdbValue<'_>) -> Result<Option<String>> {
+pub(crate) async fn hdb_value_to_string(val: HdbValue<'_>) -> Result<Option<String>> {
     match val {
         HdbValue::NULL => Ok(None),
         HdbValue::STRING(s) => Ok(Some(s)),
@@ -323,12 +401,18 @@ async fn hdb_value_to_string(val: HdbValue<'_>) -> Result<Option<String>> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct InMemoryEntry {
+    blob: StoredBlob,
+    visibility: Option<String>,
+}
+
 /// Thread-safe in-memory [`BlobStore`] keyed by `(table, key)`.
 ///
 /// Ideal for deterministic offline unit tests, local previews, and benchmarks without SAP HANA.
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryBlobStore {
-    entries: Arc<RwLock<HashMap<(String, String), StoredBlob>>>,
+    entries: Arc<RwLock<HashMap<(String, String), InMemoryEntry>>>,
 }
 
 impl InMemoryBlobStore {
@@ -338,10 +422,36 @@ impl InMemoryBlobStore {
         Self::default()
     }
 
-    /// Insert a [`StoredBlob`] into the specified `table` under `key`.
+    /// Insert a [`StoredBlob`] into the specified `table` under `key` (unrestricted visibility).
     pub fn insert(&self, table: impl Into<String>, key: impl Into<String>, blob: StoredBlob) {
         if let Ok(mut guard) = self.entries.write() {
-            guard.insert((table.into(), key.into()), blob);
+            guard.insert(
+                (table.into(), key.into()),
+                InMemoryEntry {
+                    blob,
+                    visibility: None,
+                },
+            );
+        }
+    }
+
+    /// Insert a [`StoredBlob`] into `table` under `key` along with a visibility metadata value
+    /// (e.g. `"ROLE_GATED"`, `"PUBLIC"`) evaluated when `route.visibility_table` is configured.
+    pub fn insert_with_visibility(
+        &self,
+        table: impl Into<String>,
+        key: impl Into<String>,
+        blob: StoredBlob,
+        visibility: impl Into<String>,
+    ) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.insert(
+                (table.into(), key.into()),
+                InMemoryEntry {
+                    blob,
+                    visibility: Some(visibility.into()),
+                },
+            );
         }
     }
 
@@ -351,6 +461,7 @@ impl InMemoryBlobStore {
             .write()
             .ok()
             .and_then(|mut guard| guard.remove(&(table.to_string(), key.to_string())))
+            .map(|entry| entry.blob)
     }
 
     /// Return the total number of stored entries across all tables.
@@ -375,17 +486,27 @@ impl BlobStore for InMemoryBlobStore {
                 .read()
                 .map_err(|_| CapEdgeError::Database("in-memory blob store lock poisoned".into()))?;
 
-            if let Some(blob) = guard.get(&(route.table.clone(), key.to_string())) {
-                return Ok(Some(blob.clone()));
+            if let Some(entry) = guard.get(&(route.table.clone(), key.to_string())) {
+                if route.visibility_table.is_some()
+                    && route.should_bypass_visibility(entry.visibility.as_deref())
+                {
+                    return Ok(BlobLookup::BypassToUpstream);
+                }
+                return Ok(BlobLookup::Hit(entry.blob.clone()));
             }
 
             if let Some(fallback) = &route.fallback_table
-                && let Some(blob) = guard.get(&(fallback.clone(), key.to_string()))
+                && let Some(entry) = guard.get(&(fallback.clone(), key.to_string()))
             {
-                return Ok(Some(blob.clone()));
+                if route.visibility_table.is_some()
+                    && route.should_bypass_visibility(entry.visibility.as_deref())
+                {
+                    return Ok(BlobLookup::BypassToUpstream);
+                }
+                return Ok(BlobLookup::Hit(entry.blob.clone()));
             }
 
-            Ok(None)
+            Ok(BlobLookup::Miss)
         })
     }
 }
@@ -445,6 +566,31 @@ mod tests {
         assert!(validate_sql_identifier("column", &too_long).is_err());
     }
 
+    #[test]
+    fn builds_single_roundtrip_left_join_sql_for_visibility_table() {
+        let mut route = BlobRouteConfig::new(
+            "/content/tutorials/",
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+        );
+        route.visibility_table = Some("COM_SAP_DEVELOPERS_IMS_TUTORIALS".to_string());
+
+        let sql = HanaBlobStore::build_fetch_sql(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTFILES",
+            &route,
+            "cap-intro",
+            Some("VERSION"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            sql,
+            "SELECT TOP 1 c.\"CONTENTHASH\", c.\"MIMETYPE\", c.\"CONTENT\", v.\"VISIBILITY\" \
+             FROM \"COM_SAP_DEVELOPERS_IMS_CONTENTFILES\" AS c \
+             LEFT JOIN \"COM_SAP_DEVELOPERS_IMS_TUTORIALS\" AS v ON v.\"SLUG\" = c.\"SLUG\" \
+             WHERE c.\"SLUG\" = 'cap-intro' ORDER BY c.\"VERSION\" DESC"
+        );
+    }
+
     #[tokio::test]
     async fn in_memory_store_resolves_primary_then_fallback_table() {
         let store = InMemoryBlobStore::new();
@@ -474,12 +620,60 @@ mod tests {
             },
         );
 
-        let p = store.fetch(&route, "primary-slug").await.unwrap().unwrap();
+        let BlobLookup::Hit(p) = store.fetch(&route, "primary-slug").await.unwrap() else {
+            panic!("expected Hit for primary-slug");
+        };
         assert_eq!(p.bytes, Bytes::from_static(b"primary"));
 
-        let f = store.fetch(&route, "fallback-slug").await.unwrap().unwrap();
+        let BlobLookup::Hit(f) = store.fetch(&route, "fallback-slug").await.unwrap() else {
+            panic!("expected Hit for fallback-slug");
+        };
         assert_eq!(f.bytes, Bytes::from_static(b"fallback"));
 
-        assert!(store.fetch(&route, "missing-slug").await.unwrap().is_none());
+        assert_eq!(
+            store.fetch(&route, "missing-slug").await.unwrap(),
+            BlobLookup::Miss
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_enforces_visibility_bypass_when_configured() {
+        let store = InMemoryBlobStore::new();
+        let mut route = BlobRouteConfig::new("/content/tutorials/", "PRIMARY_TBL");
+        route.visibility_table = Some("TUTORIALS_META".to_string());
+
+        store.insert_with_visibility(
+            "PRIMARY_TBL",
+            "gated-slug",
+            StoredBlob {
+                bytes: Bytes::from_static(b"secret"),
+                content_hash: "hg".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: false,
+                source_label: "rust-edge-db",
+            },
+            "role_gated",
+        );
+        store.insert_with_visibility(
+            "PRIMARY_TBL",
+            "public-slug",
+            StoredBlob {
+                bytes: Bytes::from_static(b"public"),
+                content_hash: "hp".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: false,
+                source_label: "rust-edge-db",
+            },
+            "PUBLIC",
+        );
+
+        assert_eq!(
+            store.fetch(&route, "gated-slug").await.unwrap(),
+            BlobLookup::BypassToUpstream
+        );
+        assert!(matches!(
+            store.fetch(&route, "public-slug").await.unwrap(),
+            BlobLookup::Hit(_)
+        ));
     }
 }

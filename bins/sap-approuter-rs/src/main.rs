@@ -23,8 +23,10 @@ use sap_btp_env::{BtpEnvironment, ensure_rustls_ring_provider};
 use sap_btp_observability::{LoggingConfig, correlation_id_middleware, init_logging};
 use sap_img_cdn::{ImgCdnConfig, ImgCdnService, img_cdn_handler};
 use sap_xs_router::{
-    NodeBackend, NodeSupervisor, RedirectEngine, RouteHeaderRule, StaticDirIndex, SupervisorConfig,
-    XsAppConfig, XsRouter, pick_free_loopback_port,
+    DEFAULT_HITS_FLUSH_INTERVAL, DEFAULT_REDIRECT_HTTP_TIMEOUT, DEFAULT_REDIRECT_REFRESH_INTERVAL,
+    DynamicRedirectConfig, DynamicRedirectHandles, DynamicRedirects, NodeBackend, NodeSupervisor,
+    RedirectEngine, RedirectRule, RouteHeaderRule, StaticDirIndex, SupervisorConfig, XsAppConfig,
+    XsRouter, pick_free_loopback_port,
 };
 use serde::Deserialize;
 use tokio::net::TcpListener;
@@ -97,6 +99,8 @@ struct WrapperTomlConfig {
     pub csp_splices: Vec<CspSpliceConfig>,
     /// Optional `/img-cdn` tuning.
     pub img_cdn: Option<ImgCdnTomlConfig>,
+    /// Optional dynamic redirect table polling and hit-counter batch flushing.
+    pub redirects: Option<RedirectsTomlConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,6 +119,129 @@ struct ImgCdnTomlConfig {
     pub cache_max_bytes: Option<u64>,
     pub store_destination: Option<String>,
     pub heal_enabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RedirectsTomlConfig {
+    /// MTA destination name (e.g. `"srv-api"`) resolved via `BtpEnvironment::destination()`.
+    pub source_destination: Option<String>,
+    /// Explicit base URL for redirect polling (used directly or as fallback when destination is absent).
+    pub source_url: Option<String>,
+    /// Path (or full URL) returning active redirect rules (default: `"/homepage/redirectsActive"`).
+    pub fetch_path: Option<String>,
+    /// Optional path (or full URL) accepting batched hit-counter POSTs.
+    pub hits_path: Option<String>,
+    /// Periodic refresh interval in seconds (default: `3600`).
+    pub refresh_interval_secs: Option<u64>,
+    /// Periodic hit-counter flush interval in seconds (default: `60`).
+    pub hits_flush_interval_secs: Option<u64>,
+    /// HTTP timeout in seconds for refresh and hit-flush requests (default: `5`).
+    pub timeout_secs: Option<u64>,
+    /// Optional static bootstrap rules served until the first live fetch succeeds.
+    pub bootstrap_rules: Vec<RedirectRule>,
+}
+
+fn join_base_and_path(base: &str, path: &str) -> String {
+    let trimmed_path = path.trim();
+    if trimmed_path.starts_with("http://") || trimmed_path.starts_with("https://") {
+        return trimmed_path.to_string();
+    }
+    let trimmed_base = base.trim().trim_end_matches('/');
+    let rel = trimmed_path.trim_start_matches('/');
+    if rel.is_empty() {
+        trimmed_base.to_string()
+    } else {
+        format!("{trimmed_base}/{rel}")
+    }
+}
+
+fn resolve_dynamic_redirect_config(
+    cfg: &RedirectsTomlConfig,
+    allowed_origins: &[String],
+    lookup_destination: impl Fn(&str) -> Option<String>,
+) -> Option<DynamicRedirectConfig> {
+    let fetch_path = cfg
+        .fetch_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/homepage/redirectsActive");
+
+    let dest_name = cfg
+        .source_destination
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_url = cfg
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let base_url = if let Some(name) = dest_name
+        && let Some(resolved) = lookup_destination(name)
+    {
+        Some(resolved)
+    } else if let Some(url) = explicit_url {
+        Some(url.to_string())
+    } else if let Some(name) = dest_name {
+        warn!(
+            destination = %name,
+            "redirects.source_destination not found in BTP destinations; falling back to static RedirectEngine"
+        );
+        return None;
+    } else if fetch_path.starts_with("http://") || fetch_path.starts_with("https://") {
+        None
+    } else {
+        warn!(
+            "redirects section configured without source_destination or source_url; falling back to static RedirectEngine"
+        );
+        return None;
+    };
+
+    let fetch_url = match &base_url {
+        Some(base) => join_base_and_path(base, fetch_path),
+        None => fetch_path.to_string(),
+    };
+
+    let hits_url = cfg
+        .hits_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|hp| {
+            if hp.starts_with("http://") || hp.starts_with("https://") {
+                Some(hp.to_string())
+            } else {
+                base_url.as_deref().map(|b| join_base_and_path(b, hp))
+            }
+        });
+
+    let mut dyn_cfg = DynamicRedirectConfig::new(fetch_url)
+        .with_refresh_interval(
+            cfg.refresh_interval_secs
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_REDIRECT_REFRESH_INTERVAL),
+        )
+        .with_hits_flush_interval(
+            cfg.hits_flush_interval_secs
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_HITS_FLUSH_INTERVAL),
+        )
+        .with_timeout(
+            cfg.timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_REDIRECT_HTTP_TIMEOUT),
+        )
+        .with_allowed_origins(allowed_origins.to_vec())
+        .with_bootstrap_rules(cfg.bootstrap_rules.clone());
+
+    if let Some(h) = hits_url {
+        dyn_cfg = dyn_cfg.with_hits_url(h);
+    }
+
+    Some(dyn_cfg)
 }
 
 fn is_truthy_env(name: &str) -> bool {
@@ -267,23 +394,12 @@ async fn main() -> ExitCode {
         None
     };
 
-    // Build ReDoS-safe redirect engine with pre-indexed static directory table
+    // Build ReDoS-safe redirect engine (dynamic polling when `[redirects]` resolves, else static)
     let static_dir = base_dir.join("static");
     let static_index = if static_dir.is_dir() {
         StaticDirIndex::scan(&static_dir).unwrap_or_default()
     } else {
         StaticDirIndex::default()
-    };
-    let redirect_engine = match RedirectEngine::new(
-        Vec::new(),
-        wrapper_cfg.allowed_redirect_origins,
-        static_index,
-    ) {
-        Ok(engine) => Arc::new(engine),
-        Err(err) => {
-            error!(error = %err, "failed to initialize redirect engine");
-            return ExitCode::FAILURE;
-        }
     };
 
     let mut xs_router = match XsRouter::new(xs_app, &base_dir) {
@@ -295,12 +411,57 @@ async fn main() -> ExitCode {
     };
 
     xs_router = match xs_router.with_destinations(btp_env.destinations().iter().cloned()) {
-        Ok(r) => r.with_redirects(redirect_engine),
+        Ok(r) => r,
         Err(err) => {
             error!(error = %err, "failed to configure MTA destinations on XsRouter");
             return ExitCode::FAILURE;
         }
     };
+
+    let mut dynamic_redirect_handles: Option<DynamicRedirectHandles> = None;
+    let resolved_dyn_cfg = wrapper_cfg.redirects.as_ref().and_then(|cfg| {
+        resolve_dynamic_redirect_config(cfg, &wrapper_cfg.allowed_redirect_origins, |name| {
+            btp_env.destination(name).map(|d| d.url.clone())
+        })
+    });
+
+    if let Some(dyn_cfg) = resolved_dyn_cfg {
+        info!(
+            fetch_url = %dyn_cfg.fetch_url,
+            hits_url = ?dyn_cfg.hits_url,
+            refresh_secs = dyn_cfg.refresh_interval.as_secs(),
+            hits_flush_secs = dyn_cfg.hits_flush_interval.as_secs(),
+            "enabling dynamic redirect table polling"
+        );
+        let dyn_redirects = match DynamicRedirects::new(dyn_cfg, static_index) {
+            Ok(dr) => Arc::new(dr),
+            Err(err) => {
+                error!(error = %err, "failed to initialize dynamic redirect engine");
+                if let Some(sup) = supervisor {
+                    let _ = sup.shutdown().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        dynamic_redirect_handles = Some(dyn_redirects.spawn_background_tasks());
+        xs_router = xs_router.with_dynamic_redirects(dyn_redirects);
+    } else {
+        let redirect_engine = match RedirectEngine::new(
+            Vec::new(),
+            wrapper_cfg.allowed_redirect_origins,
+            static_index,
+        ) {
+            Ok(engine) => Arc::new(engine),
+            Err(err) => {
+                error!(error = %err, "failed to initialize redirect engine");
+                if let Some(sup) = supervisor {
+                    let _ = sup.shutdown().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        xs_router = xs_router.with_redirects(redirect_engine);
+    }
 
     if let Some(backend) = node_backend {
         xs_router = xs_router.with_node_backend(backend);
@@ -403,6 +564,10 @@ async fn main() -> ExitCode {
         .with_graceful_shutdown(shutdown_signal())
         .await;
 
+    if let Some(handles) = dynamic_redirect_handles {
+        handles.shutdown().await;
+    }
+
     if let Some(sup) = supervisor {
         let _ = sup.shutdown().await;
     }
@@ -495,5 +660,95 @@ store_destination = "srv-api"
         assert_eq!(cfg.csp_splices.len(), 1);
         assert_eq!(cfg.csp_splices[0].path_prefix, "/devtoberfest");
         assert_eq!(cfg.img_cdn.unwrap().max_width, Some(2400));
+        assert!(cfg.redirects.is_none());
+    }
+
+    #[test]
+    fn loads_and_resolves_redirects_toml_section() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("approuter-rs.toml");
+        std::fs::write(
+            &file,
+            r#"
+allowed_redirect_origins = ["https://community.sap.com"]
+
+[redirects]
+source_destination = "srv-api"
+fetch_path = "/homepage/redirectsActive"
+hits_path = "/homepage/recordRedirectHits"
+refresh_interval_secs = 1800
+hits_flush_interval_secs = 30
+timeout_secs = 8
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_wrapper_toml(Some(&file)).unwrap();
+        let redirects_cfg = cfg.redirects.as_ref().expect("[redirects] should parse");
+        assert_eq!(redirects_cfg.source_destination.as_deref(), Some("srv-api"));
+        assert_eq!(
+            redirects_cfg.fetch_path.as_deref(),
+            Some("/homepage/redirectsActive")
+        );
+        assert_eq!(
+            redirects_cfg.hits_path.as_deref(),
+            Some("/homepage/recordRedirectHits")
+        );
+        assert_eq!(redirects_cfg.refresh_interval_secs, Some(1800));
+        assert_eq!(redirects_cfg.hits_flush_interval_secs, Some(30));
+
+        // Resolve via MTA destination lookup
+        let resolved =
+            resolve_dynamic_redirect_config(redirects_cfg, &cfg.allowed_redirect_origins, |name| {
+                (name == "srv-api").then(|| "https://srv-api.cfapps.eu10.hana.ondemand.com/".into())
+            })
+            .expect("destination should resolve");
+        assert_eq!(
+            resolved.fetch_url,
+            "https://srv-api.cfapps.eu10.hana.ondemand.com/homepage/redirectsActive"
+        );
+        assert_eq!(
+            resolved.hits_url.as_deref(),
+            Some("https://srv-api.cfapps.eu10.hana.ondemand.com/homepage/recordRedirectHits")
+        );
+        assert_eq!(resolved.refresh_interval, Duration::from_secs(1800));
+        assert_eq!(resolved.hits_flush_interval, Duration::from_secs(30));
+        assert_eq!(resolved.timeout, Duration::from_secs(8));
+        assert_eq!(resolved.allowed_origins, vec!["https://community.sap.com"]);
+
+        // Missing destination falls back gracefully to None
+        assert!(resolve_dynamic_redirect_config(redirects_cfg, &[], |_| None).is_none());
+
+        // Explicit source_url works without destination
+        let explicit_toml: WrapperTomlConfig = toml::from_str(
+            r#"
+[redirects]
+source_url = "http://localhost:4004"
+fetch_path = "/homepage/redirectsActive"
+hits_path = "/homepage/recordRedirectHits"
+"#,
+        )
+        .unwrap();
+        let explicit_resolved =
+            resolve_dynamic_redirect_config(explicit_toml.redirects.as_ref().unwrap(), &[], |_| {
+                None
+            })
+            .unwrap();
+        assert_eq!(
+            explicit_resolved.fetch_url,
+            "http://localhost:4004/homepage/redirectsActive"
+        );
+        assert_eq!(
+            explicit_resolved.hits_url.as_deref(),
+            Some("http://localhost:4004/homepage/recordRedirectHits")
+        );
+        assert_eq!(
+            explicit_resolved.refresh_interval,
+            DEFAULT_REDIRECT_REFRESH_INTERVAL
+        );
+        assert_eq!(
+            explicit_resolved.hits_flush_interval,
+            DEFAULT_HITS_FLUSH_INTERVAL
+        );
     }
 }

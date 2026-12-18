@@ -18,8 +18,25 @@ stored_gzip = true
 lowercase_canonical_redirect = true
 passthrough_prefixes = ["group-", "mission-"]
 cache_control = "public, max-age=300, stale-while-revalidate=3600"
+# Optional single-roundtrip ROLE_GATED visibility guard (LEFT JOIN; never cached publicly):
+# visibility_table = "COM_SAP_DEVELOPERS_IMS_TUTORIALS"
+# visibility_key_column = "SLUG"
+# visibility_column = "VISIBILITY"
+# bypass_visibility_values = ["ROLE_GATED"]
+
+# Optional cross-instance cache-generation coherence (HANA cds-caching poller + webhook):
+# [coherence]
+# enabled = true
+# table = "CDS_CACHING_CACHE"
+# key_column = "ID"
+# value_column = "VALUE"
+# generation_key = "content-cache-generation"
+# poll_interval_secs = 5
+# invalidate_endpoint = "/_edge/invalidate"
+# invalidate_token_env = "CAP_EDGE_INVALIDATE_TOKEN"
 
 # Pre-V8 per-IP edge rate limit on public OData catalog queries
+# (Automatically uses bound BTP Redis when available, failing open to local governor.)
 [[rate_limits]]
 path_prefix = "/odata/v4/catalog/"
 requests_per_minute = 180

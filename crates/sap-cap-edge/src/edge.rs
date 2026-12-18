@@ -2,7 +2,7 @@
 //! and unified Axum router composition.
 
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -16,14 +16,17 @@ use flate2::read::GzDecoder;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
 use moka::future::Cache;
-use serde::Serialize;
+use sap_btp_env::SecretString;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-use crate::blob_store::{BlobStore, StoredBlob};
+use crate::blob_store::{BlobLookup, BlobStore, StoredBlob};
 use crate::config::{BlobRouteConfig, CapEdgeConfig};
 use crate::error::{CapEdgeError, Result};
 use crate::proxy::CapUpstreamProxy;
-use crate::rate_limit::{EdgeRateLimiter, RateLimitDecision, too_many_requests_response};
+use crate::rate_limit::{
+    DistributedRateLimitBackend, EdgeRateLimiter, RateLimitDecision, too_many_requests_response,
+};
 
 /// Header name identifying whether a response was served from the Rust edge cache or DB.
 pub const HEADER_CONTENT_SOURCE: &str = "x-content-source";
@@ -33,6 +36,9 @@ pub const SOURCE_EDGE_CACHE: &str = "rust-edge-cache";
 
 /// Safety ceiling on gunzipped BLOB output size (64 MiB) to guard against malformed payloads.
 const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum JSON request body accepted by `POST /_edge/invalidate` (64 KiB).
+const MAX_INVALIDATE_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
@@ -45,7 +51,18 @@ struct CacheKey {
 enum FetchFailure {
     LoadShed,
     NotFound,
+    BypassToUpstream,
     Backend(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct InvalidateRequest {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    slugs: Vec<String>,
 }
 
 /// Snapshot of runtime [`CapEdge`] cache and concurrency metrics.
@@ -67,6 +84,8 @@ pub struct EdgeStats {
     pub rate_limit_rules: usize,
     /// Whether a [`BlobStore`] is attached (false when running in proxy-only degradation mode).
     pub blob_store_enabled: bool,
+    /// Whether a distributed rate-limit backend (e.g. Redis) is attached.
+    pub distributed_rate_limit_enabled: bool,
 }
 
 struct CapEdgeInner {
@@ -75,16 +94,18 @@ struct CapEdgeInner {
     routes_by_specificity: Vec<(usize, BlobRouteConfig)>,
     blob_store: Option<Arc<dyn BlobStore>>,
     cache: Cache<CacheKey, StoredBlob>,
-    generation: AtomicU64,
+    generation: Arc<AtomicU64>,
     db_semaphore: Arc<Semaphore>,
     rate_limiter: EdgeRateLimiter,
     proxy: CapUpstreamProxy,
+    invalidate_token: Option<SecretString>,
 }
 
 /// Generic SAP CAP data-plane edge combining:
-/// 1. Pre-V8 per-IP rate limiting (`governor`),
-/// 2. Zero-gunzip HANA BLOB fast-path + off-heap weighted `moka` coherence cache + load shedding,
-/// 3. Transparent streaming reverse proxy (HTTP + WebSocket) to CAP `cds-serve`.
+/// 1. Cache invalidation webhook (`POST /_edge/invalidate`) + HANA generation coherence,
+/// 2. Pre-V8 per-IP rate limiting (optional Redis distributed + local `governor` fail-open),
+/// 3. Zero-gunzip HANA BLOB fast-path + visibility guard + off-heap weighted `moka` cache + load shedding,
+/// 4. Transparent streaming reverse proxy (HTTP + WebSocket) to CAP `cds-serve`.
 #[derive(Clone)]
 pub struct CapEdge {
     inner: Arc<CapEdgeInner>,
@@ -102,6 +123,7 @@ impl CapEdge {
     ) -> Result<Self> {
         config.validate()?;
         let rate_limiter = EdgeRateLimiter::new(&config.rate_limits)?;
+        let invalidate_token = resolve_invalidate_token(&config);
 
         let mut routes_by_specificity: Vec<(usize, BlobRouteConfig)> =
             config.blob_routes.iter().cloned().enumerate().collect();
@@ -129,10 +151,11 @@ impl CapEdge {
                 routes_by_specificity,
                 blob_store,
                 cache,
-                generation: AtomicU64::new(1),
+                generation: Arc::new(AtomicU64::new(1)),
                 db_semaphore,
                 rate_limiter,
                 proxy,
+                invalidate_token,
             }),
         })
     }
@@ -149,6 +172,53 @@ impl CapEdge {
     /// Construct a [`CapEdge`] without a [`BlobStore`] (graceful proxy + rate-limit mode).
     pub fn with_upstream_only(config: CapEdgeConfig, proxy: CapUpstreamProxy) -> Result<Self> {
         Self::new(config, None, proxy)
+    }
+
+    /// Return a [`CapEdge`] sharing cache/generation state with an explicit shared bearer token
+    /// protecting `POST /_edge/invalidate`.
+    #[must_use]
+    pub fn with_invalidate_token(self, token: impl Into<SecretString>) -> Self {
+        let secret = token.into();
+        let invalidate_token = if secret.is_empty() {
+            None
+        } else {
+            Some(secret)
+        };
+        Self {
+            inner: Arc::new(CapEdgeInner {
+                config: self.inner.config.clone(),
+                routes_by_specificity: self.inner.routes_by_specificity.clone(),
+                blob_store: self.inner.blob_store.clone(),
+                cache: self.inner.cache.clone(),
+                generation: Arc::clone(&self.inner.generation),
+                db_semaphore: Arc::clone(&self.inner.db_semaphore),
+                rate_limiter: self.inner.rate_limiter.clone(),
+                proxy: self.inner.proxy.clone(),
+                invalidate_token,
+            }),
+        }
+    }
+
+    /// Return a [`CapEdge`] sharing cache/generation state with a distributed rate-limit backend
+    /// (such as [`crate::RedisRateLimitBackend`]) attached.
+    #[must_use]
+    pub fn with_distributed_rate_limiter(
+        self,
+        backend: Arc<dyn DistributedRateLimitBackend>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(CapEdgeInner {
+                config: self.inner.config.clone(),
+                routes_by_specificity: self.inner.routes_by_specificity.clone(),
+                blob_store: self.inner.blob_store.clone(),
+                cache: self.inner.cache.clone(),
+                generation: Arc::clone(&self.inner.generation),
+                db_semaphore: Arc::clone(&self.inner.db_semaphore),
+                rate_limiter: self.inner.rate_limiter.with_distributed_backend(backend),
+                proxy: self.inner.proxy.clone(),
+                invalidate_token: self.inner.invalidate_token.clone(),
+            }),
+        }
     }
 
     /// Build an Axum [`Router`] handling all HTTP methods and paths through the edge pipeline.
@@ -242,6 +312,7 @@ impl CapEdge {
             blob_routes: self.inner.config.blob_routes.len(),
             rate_limit_rules: self.inner.rate_limiter.rule_count(),
             blob_store_enabled: self.inner.blob_store.is_some(),
+            distributed_rate_limit_enabled: self.inner.rate_limiter.has_distributed_backend(),
         }
     }
 
@@ -254,10 +325,101 @@ impl CapEdge {
         None
     }
 
+    async fn handle_invalidate_request(&self, req: Request, peer_ip: Option<IpAddr>) -> Response {
+        // Enforce constant-time bearer token check (when configured) OR direct loopback-only IP check.
+        if let Some(expected_token) = &self.inner.invalidate_token {
+            let provided = extract_bearer_token(req.headers());
+            let authorized = provided.is_some_and(|tok| {
+                constant_time_eq(tok.as_bytes(), expected_token.expose().as_bytes())
+            });
+            if !authorized {
+                tracing::warn!(
+                    ?peer_ip,
+                    "rejected unauthorized cache invalidation request (invalid or missing bearer token)"
+                );
+                return json_error_response(StatusCode::FORBIDDEN, "Forbidden");
+            }
+        } else {
+            let has_forwarded_for = req.headers().contains_key("x-forwarded-for");
+            let is_direct_loopback =
+                !has_forwarded_for && peer_ip.is_some_and(|ip| ip.is_loopback());
+            if !is_direct_loopback {
+                tracing::warn!(
+                    ?peer_ip,
+                    has_forwarded_for,
+                    "rejected cache invalidation request from non-loopback caller"
+                );
+                return json_error_response(StatusCode::FORBIDDEN, "Forbidden");
+            }
+        }
+
+        if req.method() != Method::POST {
+            return method_not_allowed_response("POST");
+        }
+
+        let body_bytes =
+            match axum::body::to_bytes(req.into_body(), MAX_INVALIDATE_BODY_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("failed to read invalidation payload: {err}"),
+                    );
+                }
+            };
+
+        let payload: InvalidateRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid JSON payload: {err}"),
+                );
+            }
+        };
+
+        if payload.all {
+            let generation = self.bump_generation();
+            return invalidate_ok_response(generation);
+        }
+
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(slug) = payload.slug {
+            let trimmed = slug.trim();
+            if !trimmed.is_empty() {
+                keys.push(trimmed.to_string());
+            }
+        }
+        for slug in payload.slugs {
+            let trimmed = slug.trim();
+            if !trimmed.is_empty() {
+                keys.push(trimmed.to_string());
+            }
+        }
+
+        if keys.is_empty() {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalidation payload must specify {\"all\": true}, {\"slug\": \"...\"}, or {\"slugs\": [...]}",
+            );
+        }
+
+        for key in &keys {
+            self.invalidate(key).await;
+        }
+        let generation = self.generation();
+        tracing::info!(
+            invalidated_keys = keys.len(),
+            generation,
+            "processed explicit CAP edge cache invalidation webhook"
+        );
+        invalidate_ok_response(generation)
+    }
+
     async fn serve_blob_route(
         &self,
         req: Request,
-        peer_ip: Option<std::net::IpAddr>,
+        peer_ip: Option<IpAddr>,
         store: Arc<dyn BlobStore>,
         route_index: usize,
         route: BlobRouteConfig,
@@ -313,8 +475,9 @@ impl CapEdge {
                         .try_acquire_owned()
                         .map_err(|_| FetchFailure::LoadShed)?;
                     match fetch_store.fetch(&fetch_route, &fetch_key).await {
-                        Ok(Some(blob)) => Ok(blob),
-                        Ok(None) => Err(FetchFailure::NotFound),
+                        Ok(BlobLookup::Hit(blob)) => Ok(blob),
+                        Ok(BlobLookup::Miss) => Err(FetchFailure::NotFound),
+                        Ok(BlobLookup::BypassToUpstream) => Err(FetchFailure::BypassToUpstream),
                         Err(err) => Err(FetchFailure::Backend(err.to_string())),
                     }
                 })
@@ -336,6 +499,14 @@ impl CapEdge {
                     }
                     FetchFailure::NotFound => {
                         // Fall through cleanly to CAP for styled 404 or slug-rename redirects.
+                        return self.inner.proxy.forward(req, peer_ip).await;
+                    }
+                    FetchFailure::BypassToUpstream => {
+                        // Visibility-guarded (e.g. ROLE_GATED): NEVER cached publicly; forward directly to CAP.
+                        tracing::debug!(
+                            key = %raw_key,
+                            "visibility guard bypassed public edge cache; forwarding directly to CAP upstream"
+                        );
                         return self.inner.proxy.forward(req, peer_ip).await;
                     }
                     FetchFailure::Backend(msg) => {
@@ -428,14 +599,23 @@ async fn handle_edge_request(State(edge): State<CapEdge>, req: Request) -> Respo
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
 
-    // Step 1: Pre-V8 per-IP rate limiting BEFORE cache/DB/Node.
+    // Step 0: Internal cache-invalidation webhook (POST /_edge/invalidate) BEFORE proxying to CAP.
+    if let Some(endpoint) = edge.inner.config.coherence.normalized_invalidate_endpoint()
+        && req.uri().path() == endpoint
+    {
+        return edge.handle_invalidate_request(req, peer_ip).await;
+    }
+
+    // Step 1: Pre-V8 per-IP rate limiting (optional Redis distributed + local governor fail-open)
+    // BEFORE cache/DB/Node.
     if let RateLimitDecision::Limited {
         retry_after_secs,
         rule_prefix,
     } = edge
         .inner
         .rate_limiter
-        .check(req.uri().path(), req.headers(), peer_ip)
+        .check_request(req.uri().path(), req.headers(), peer_ip)
+        .await
     {
         tracing::debug!(
             path = %req.uri().path(),
@@ -460,6 +640,86 @@ async fn handle_edge_request(State(edge): State<CapEdge>, req: Request) -> Respo
 
     // Step 3: Transparent streaming reverse proxy to CAP `cds-serve`.
     edge.inner.proxy.forward(req, peer_ip).await
+}
+
+fn resolve_invalidate_token(config: &CapEdgeConfig) -> Option<SecretString> {
+    let env_name = config
+        .coherence
+        .invalidate_token_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    match std::env::var(env_name) {
+        Ok(raw) if !raw.trim().is_empty() => Some(SecretString::new(raw.trim().to_string())),
+        _ => {
+            tracing::warn!(
+                env_var = env_name,
+                "coherence.invalidate_token_env is configured but unset/empty; restricting invalidate endpoint to loopback callers"
+            );
+            None
+        }
+    }
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() { None } else { Some(token) }
+}
+
+/// Constant-time byte-slice comparison (no short-circuiting on first differing byte).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn invalidate_ok_response(generation: u64) -> Response {
+    let payload = serde_json::json!({
+        "ok": true,
+        "generation": generation,
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(payload))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn json_error_response(status: StatusCode, message: &str) -> Response {
+    let payload = serde_json::json!({ "error": message }).to_string();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(payload))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn method_not_allowed_response(allow: &str) -> Response {
+    let payload = serde_json::json!({ "error": "Method not allowed" }).to_string();
+    let mut builder = Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Ok(val) = HeaderValue::from_str(allow) {
+        builder = builder.header(header::ALLOW, val);
+    }
+    builder
+        .body(Body::from(payload))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 /// Decompress gzip bytes with a safety output ceiling.
@@ -670,7 +930,7 @@ mod tests {
 
     use super::*;
     use crate::blob_store::{BlobFuture, InMemoryBlobStore};
-    use crate::config::RateLimitRule;
+    use crate::config::{CoherenceConfig, RateLimitRule};
 
     fn gzip_payload(plain: &[u8]) -> Bytes {
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
@@ -693,6 +953,7 @@ mod tests {
             max_concurrent_db_reads: 8,
             load_shed_retry_after_secs: 5,
             rate_limits: Vec::new(),
+            coherence: CoherenceConfig::default(),
         }
     }
 
@@ -1016,7 +1277,7 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.started.notify_one();
                 self.release.notified().await;
-                Ok(Some(StoredBlob {
+                Ok(BlobLookup::Hit(StoredBlob {
                     bytes: gzip_payload(format!("hello {key}").as_bytes()),
                     content_hash: format!("hash-{key}"),
                     mime_type: "text/html".into(),
@@ -1205,5 +1466,328 @@ mod tests {
 
         let empty = HeaderMap::new();
         assert!(!accepts_gzip(&empty));
+    }
+
+    #[tokio::test]
+    async fn role_gated_visibility_bypasses_public_cache_and_hits_cap_upstream_every_time() {
+        let upstream = MockServer::start().await;
+        // CAP upstream MUST receive BOTH consecutive requests (proving zero public edge caching!).
+        Mock::given(method("GET"))
+            .and(path("/content/tutorials/partner-only-guide"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("cache-control", "private, no-store")
+                    .set_body_string("CAP role-checked HTML"),
+            )
+            .expect(2)
+            .mount(&upstream)
+            .await;
+
+        let store = Arc::new(InMemoryBlobStore::new());
+        store.insert_with_visibility(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "partner-only-guide",
+            StoredBlob {
+                bytes: gzip_payload(b"leaked-if-cached"),
+                content_hash: "gated-hash".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+            "ROLE_GATED",
+        );
+        store.insert_with_visibility(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "public-guide",
+            StoredBlob {
+                bytes: gzip_payload(b"public-html"),
+                content_hash: "public-hash".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+            "PUBLIC",
+        );
+
+        let mut cfg = base_config();
+        cfg.blob_routes[0].visibility_table = Some("COM_SAP_DEVELOPERS_IMS_TUTORIALS".to_string());
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_blob_store(cfg, store, proxy).unwrap();
+        let app = edge.router();
+
+        // Request 1 & Request 2 for ROLE_GATED tutorial both forward directly to CAP upstream.
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/content/tutorials/partner-only-guide")
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.headers().get(HEADER_CONTENT_SOURCE).is_none());
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), b"CAP role-checked HTML");
+        }
+
+        // Flush pending moka maintenance tasks and confirm ZERO entries were cached for ROLE_GATED.
+        edge.inner.cache.run_pending_tasks().await;
+        assert_eq!(edge.stats().cache_entries, 0);
+
+        // Public tutorial still uses the zero-gunzip fast-path and populates cache.
+        let r_pub_1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/tutorials/public-guide")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_1.status(), StatusCode::OK);
+        assert_eq!(
+            r_pub_1.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            "rust-edge-db"
+        );
+
+        let r_pub_2 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/content/tutorials/public-guide")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_2.status(), StatusCode::OK);
+        assert_eq!(
+            r_pub_2.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            SOURCE_EDGE_CACHE
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_webhook_enforces_loopback_when_no_token_configured() {
+        let upstream = MockServer::start().await;
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_upstream_only(base_config(), proxy).unwrap();
+        let app = edge.router();
+
+        // 1. Missing ConnectInfo -> 403 Forbidden (fail-closed).
+        let req_no_ip = Request::builder()
+            .method(Method::POST)
+            .uri("/_edge/invalidate")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"all":true}"#))
+            .unwrap();
+        let resp_no_ip = app.clone().oneshot(req_no_ip).await.unwrap();
+        assert_eq!(resp_no_ip.status(), StatusCode::FORBIDDEN);
+        assert_eq!(edge.generation(), 1);
+
+        // 2. Non-loopback peer IP -> 403 Forbidden.
+        let mut req_ext = Request::builder()
+            .method(Method::POST)
+            .uri("/_edge/invalidate")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"all":true}"#))
+            .unwrap();
+        req_ext
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 5], 44321))));
+        let resp_ext = app.clone().oneshot(req_ext).await.unwrap();
+        assert_eq!(resp_ext.status(), StatusCode::FORBIDDEN);
+        assert_eq!(edge.generation(), 1);
+
+        // 3. Loopback peer IP WITH X-Forwarded-For (proxied external caller) -> 403 Forbidden.
+        let mut req_proxied = Request::builder()
+            .method(Method::POST)
+            .uri("/_edge/invalidate")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", "198.51.100.7")
+            .body(Body::from(r#"{"all":true}"#))
+            .unwrap();
+        req_proxied
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+        let resp_proxied = app.clone().oneshot(req_proxied).await.unwrap();
+        assert_eq!(resp_proxied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(edge.generation(), 1);
+
+        // 4. Direct loopback 127.0.0.1 -> 200 OK and bumps generation.
+        let mut req_local = Request::builder()
+            .method(Method::POST)
+            .uri("/_edge/invalidate")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"all":true}"#))
+            .unwrap();
+        req_local
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+        let resp_local = app.oneshot(req_local).await.unwrap();
+        assert_eq!(resp_local.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp_local.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body, serde_json::json!({ "ok": true, "generation": 2 }));
+        assert_eq!(edge.generation(), 2);
+    }
+
+    #[tokio::test]
+    async fn invalidate_webhook_bearer_token_refreshes_cached_blobs() {
+        let upstream = MockServer::start().await;
+        let store = Arc::new(InMemoryBlobStore::new());
+        store.insert(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "webhook-slug",
+            StoredBlob {
+                bytes: gzip_payload(b"v1-body"),
+                content_hash: "wh-v1".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+        );
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_blob_store(
+            base_config(),
+            Arc::clone(&store) as Arc<dyn BlobStore>,
+            proxy,
+        )
+        .unwrap()
+        .with_invalidate_token("super-secret-edge-token");
+        let app = edge.router();
+
+        // Warm cache with v1.
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/tutorials/webhook-slug")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.headers().get(header::ETAG).unwrap(), "\"wh-v1\"");
+
+        // Wrong bearer token -> 403 Forbidden.
+        let resp_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_edge/invalidate")
+                    .header(header::AUTHORIZATION, "Bearer wrong-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"all":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::FORBIDDEN);
+        assert_eq!(edge.generation(), 1);
+
+        // Update store to v2 and invalidate via {"slug": "webhook-slug"} with valid bearer token.
+        store.insert(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "webhook-slug",
+            StoredBlob {
+                bytes: gzip_payload(b"v2-body"),
+                content_hash: "wh-v2".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+        );
+        let resp_slug = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_edge/invalidate")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-edge-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"slug":"webhook-slug"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_slug.status(), StatusCode::OK);
+        let slug_json: serde_json::Value =
+            serde_json::from_slice(&resp_slug.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            slug_json,
+            serde_json::json!({ "ok": true, "generation": 1 })
+        );
+
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/tutorials/webhook-slug")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.headers().get(header::ETAG).unwrap(), "\"wh-v2\"");
+        assert_eq!(
+            r2.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            "rust-edge-db"
+        );
+
+        // Update store to v3 and invalidate via {"all": true} with valid bearer token.
+        store.insert(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "webhook-slug",
+            StoredBlob {
+                bytes: gzip_payload(b"v3-body"),
+                content_hash: "wh-v3".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+        );
+        let resp_all = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_edge/invalidate")
+                    .header(header::AUTHORIZATION, "Bearer super-secret-edge-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"all":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_all.status(), StatusCode::OK);
+        let all_json: serde_json::Value =
+            serde_json::from_slice(&resp_all.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(all_json, serde_json::json!({ "ok": true, "generation": 2 }));
+
+        let r3 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/content/tutorials/webhook-slug")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.headers().get(header::ETAG).unwrap(), "\"wh-v3\"");
+        assert_eq!(
+            r3.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            "rust-edge-db"
+        );
     }
 }

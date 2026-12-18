@@ -12,6 +12,7 @@
 //! shim path, or CSRF-protected mutating request.
 
 pub mod config;
+pub mod dynamic_redirects;
 pub mod error;
 pub mod headers;
 pub mod matcher;
@@ -40,6 +41,10 @@ pub use config::{
     AuthenticationMethod, ErrorPage, LoginConfig, LogoutConfig, ResponseHeader, WebsocketsConfig,
     XsAppConfig, XsRoute, XsScope,
 };
+pub use dynamic_redirects::{
+    DEFAULT_HITS_FLUSH_INTERVAL, DEFAULT_REDIRECT_HTTP_TIMEOUT, DEFAULT_REDIRECT_REFRESH_INTERVAL,
+    DynamicRedirectConfig, DynamicRedirectHandles, DynamicRedirects, parse_redirect_rules_json,
+};
 pub use error::{Result, XsRouterError};
 pub use headers::{HeaderPolicy, HeaderRuleAction, RouteHeaderRule, splice_csp_directive};
 pub use matcher::{MatchedRoute, RouteAction, RouteMatcher, expand_target};
@@ -65,6 +70,7 @@ struct XsRouterState {
     matcher: RouteMatcher,
     destinations: HashMap<String, Url>,
     redirects: Option<Arc<RedirectEngine>>,
+    dynamic_redirects: Option<Arc<DynamicRedirects>>,
     headers: HeaderPolicy,
     static_files: StaticFileServer,
     proxy: ReverseProxy,
@@ -79,6 +85,7 @@ pub struct XsRouter {
     base_dir: PathBuf,
     destinations: HashMap<String, Url>,
     redirects: Option<Arc<RedirectEngine>>,
+    dynamic_redirects: Option<Arc<DynamicRedirects>>,
     headers: HeaderPolicy,
     proxy_timeout: Duration,
     node_backend: Option<NodeBackend>,
@@ -99,6 +106,7 @@ impl XsRouter {
             base_dir: base_dir.into(),
             destinations: HashMap::new(),
             redirects: None,
+            dynamic_redirects: None,
             headers,
             proxy_timeout: DEFAULT_PROXY_TIMEOUT,
             node_backend: None,
@@ -142,6 +150,19 @@ impl XsRouter {
     #[must_use]
     pub fn with_redirects(mut self, redirects: Arc<RedirectEngine>) -> Self {
         self.redirects = Some(redirects);
+        self.dynamic_redirects = None;
+        self
+    }
+
+    /// Attach a hot-reloadable [`DynamicRedirects`] evaluated on `GET`/`HEAD` requests before
+    /// `xs-app.json` matching.
+    ///
+    /// Reads the latest atomically swapped [`RedirectEngine`] in O(1) time per request and
+    /// accumulates hit telemetry on the shared [`HitCounter`].
+    #[must_use]
+    pub fn with_dynamic_redirects(mut self, redirects: Arc<DynamicRedirects>) -> Self {
+        self.dynamic_redirects = Some(redirects);
+        self.redirects = None;
         self
     }
 
@@ -214,10 +235,16 @@ impl XsRouter {
         &self.matcher
     }
 
-    /// Access the attached [`RedirectEngine`], if configured.
+    /// Access the attached static [`RedirectEngine`], if configured.
     #[must_use]
     pub fn redirects(&self) -> Option<&Arc<RedirectEngine>> {
         self.redirects.as_ref()
+    }
+
+    /// Access the attached hot-reloadable [`DynamicRedirects`], if configured.
+    #[must_use]
+    pub fn dynamic_redirects(&self) -> Option<&Arc<DynamicRedirects>> {
+        self.dynamic_redirects.as_ref()
     }
 
     /// Build the unified [`axum::Router`] serving mounted sub-routers, redirects,
@@ -231,6 +258,7 @@ impl XsRouter {
             matcher: self.matcher,
             destinations: self.destinations,
             redirects: self.redirects,
+            dynamic_redirects: self.dynamic_redirects,
             headers: self.headers,
             static_files,
             proxy,
@@ -276,22 +304,30 @@ async fn handle_xs_request(
     }
 
     // 2. ReDoS-safe redirect engine (GET & HEAD only, matching approuter server.js)
-    if (method == Method::GET || method == Method::HEAD)
-        && let Some(redirects) = &state.redirects
-        && let Some(hit) = redirects.resolve(&path_and_query)
-    {
-        let status = StatusCode::from_u16(hit.status_code).unwrap_or(StatusCode::MOVED_PERMANENTLY);
-        let mut builder = Response::builder()
-            .status(status)
-            .header(CACHE_CONTROL, "public, max-age=86400");
-        if let Ok(loc) = HeaderValue::from_str(&hit.location) {
-            builder = builder.header(LOCATION, loc);
+    if method == Method::GET || method == Method::HEAD {
+        let redirect_hit = if let Some(dynamic) = &state.dynamic_redirects {
+            dynamic.resolve(&path_and_query)
+        } else if let Some(redirects) = &state.redirects {
+            redirects.resolve(&path_and_query)
+        } else {
+            None
+        };
+
+        if let Some(hit) = redirect_hit {
+            let status =
+                StatusCode::from_u16(hit.status_code).unwrap_or(StatusCode::MOVED_PERMANENTLY);
+            let mut builder = Response::builder()
+                .status(status)
+                .header(CACHE_CONTROL, "public, max-age=86400");
+            if let Ok(loc) = HeaderValue::from_str(&hit.location) {
+                builder = builder.header(LOCATION, loc);
+            }
+            let mut resp = builder
+                .body(Body::empty())
+                .unwrap_or_else(|_| Response::new(Body::empty()));
+            state.headers.apply(&path_and_query, resp.headers_mut());
+            return resp;
         }
-        let mut resp = builder
-            .body(Body::empty())
-            .unwrap_or_else(|_| Response::new(Body::empty()));
-        state.headers.apply(&path_and_query, resp.headers_mut());
-        return resp;
     }
 
     // 3. Classify route via linear-time RegexSet matcher
@@ -400,7 +436,7 @@ mod tests {
     use http::header::{CONTENT_SECURITY_POLICY, ETAG, IF_NONE_MATCH};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -751,5 +787,103 @@ mod tests {
             &r_csrf_post.into_body().collect().await.unwrap().to_bytes()[..],
             b"csrf-checked-by-node"
         );
+    }
+
+    #[tokio::test]
+    async fn end_to_end_xs_router_with_dynamic_redirects_hot_reload_and_hit_flush() {
+        let tmp = tempfile::tempdir().unwrap();
+        let static_dir = tmp.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(static_dir.join("404.html"), "<h1>404</h1>").unwrap();
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/homepage/redirectsActive"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{
+                    "@odata.context": "$metadata#redirectsActive",
+                    "value": [
+                        {
+                            "id": "rule-abap",
+                            "fromPath": "/abap",
+                            "toPath": "/topics/abap-platform/",
+                            "statusCode": 301,
+                            "isPattern": false,
+                            "isActive": true
+                        }
+                    ]
+                }"#,
+            ))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/homepage/recordRedirectHits"))
+            .and(body_json(serde_json::json!({
+                "hits": [
+                    { "id": "b1", "count": 1 },
+                    { "id": "rule-abap", "count": 2 }
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let dyn_cfg = DynamicRedirectConfig::new(format!("{}/homepage/redirectsActive", srv.uri()))
+            .with_hits_url(format!("{}/homepage/recordRedirectHits", srv.uri()))
+            .with_bootstrap_rules(vec![RedirectRule {
+                id: "b1".into(),
+                from_path: "/index.html".into(),
+                to_path: "/".into(),
+                status_code: 301,
+                is_regex: false,
+            }]);
+
+        let dyn_redirects =
+            Arc::new(DynamicRedirects::new(dyn_cfg, StaticDirIndex::default()).unwrap());
+
+        let config = XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap();
+        let app = XsRouter::new(config, tmp.path())
+            .unwrap()
+            .with_dynamic_redirects(Arc::clone(&dyn_redirects))
+            .into_axum_router()
+            .unwrap();
+
+        // Hit bootstrap redirect before live refresh
+        let r_boot = app
+            .clone()
+            .oneshot(Request::get("/index.html").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_boot.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(r_boot.headers().get(LOCATION).unwrap(), "/");
+
+        // Hot-reload live table from wiremock
+        assert_eq!(dyn_redirects.refresh_once().await.unwrap(), 1);
+
+        // Hit live redirect twice (GET + HEAD) via XsRouter
+        let r_live1 = app
+            .clone()
+            .oneshot(Request::get("/abap?ref=old").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_live1.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            r_live1.headers().get(LOCATION).unwrap(),
+            "/topics/abap-platform/?ref=old"
+        );
+
+        let r_live2 = app
+            .clone()
+            .oneshot(Request::head("/abap").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_live2.status(), StatusCode::MOVED_PERMANENTLY);
+
+        // Flush hits -> verifies exact `{ "hits": [{ "id": "b1", "count": 1 }, { "id": "rule-abap", "count": 2 }] }`
+        let flushed = dyn_redirects.flush_hits_once().await.unwrap();
+        assert_eq!(flushed, 2);
     }
 }

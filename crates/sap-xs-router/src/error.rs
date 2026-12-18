@@ -100,6 +100,14 @@ pub enum XsRouterError {
         /// Configured readiness timeout.
         timeout: std::time::Duration,
     },
+
+    /// Failed to fetch or parse dynamic redirect rules from upstream.
+    #[error("dynamic redirect refresh failed: {0}")]
+    RedirectRefresh(String),
+
+    /// Failed to flush redirect hit-counter batch to upstream.
+    #[error("redirect hit-counter flush failed: {0}")]
+    RedirectHitFlush(String),
 }
 
 /// Convenience result alias for `sap-xs-router`.

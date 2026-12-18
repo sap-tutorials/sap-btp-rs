@@ -66,18 +66,19 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 
 # TLS & Crypto (pure Rust / ring — zero OpenSSL or CMake dependency)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
-rsa = { version = "0.9", features = ["sha2", "pem"] }
-aes-gcm = "0.10"
-sha2 = "0.10"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
+rsa = { version = "0.10", features = ["getrandom"] }
+aes-gcm = "0.11"
+sha2 = "0.11"
 base64 = "0.22"
-rand = "0.8"
+rand = "0.10"
 zeroize = { version = "1.8", features = ["derive"] }
 
 # Caching, pooling, rate limiting, compression
 deadpool = { version = "0.12", features = ["managed", "rt_tokio_1"] }
 moka = { version = "0.12", features = ["future"] }
 governor = "0.10"
+redis = { version = "1.8", default-features = false, features = ["aio", "tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
 flate2 = "1.1"
 
 # Image processing (Phase 2a /img-cdn)

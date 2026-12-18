@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use rand::rngs::OsRng;
+use rand::rngs::SysRng;
 use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
-use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
 use sap_btp_credstore::{
     CredStoreClient, CredStoreConfig, CredStoreCredentials, CredStoreEncryption, CredStoreError,
     JweHeader, NAMESPACE_HEADER, SecretRecord, SecretString, decrypt_jwe, encrypt_jwe, ensure_pem,
@@ -19,11 +19,11 @@ use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 struct TestKeyMaterial {
-    client_priv: RsaPrivateKey,
-    client_pub: RsaPublicKey,
+    client_priv: PrivateKey,
+    client_pub: PublicKey,
     client_priv_pem: String,
     client_priv_raw_b64: String,
-    server_priv: RsaPrivateKey,
+    server_priv: PrivateKey,
     server_pub_pem: String,
     server_pub_raw_b64: String,
     mtls_cert_pem: String,
@@ -33,8 +33,8 @@ struct TestKeyMaterial {
 fn test_keys() -> &'static TestKeyMaterial {
     static KEYS: OnceLock<TestKeyMaterial> = OnceLock::new();
     KEYS.get_or_init(|| {
-        let client_priv = RsaPrivateKey::new(&mut OsRng, 2048).expect("client RSA-2048 key");
-        let client_pub = RsaPublicKey::from(&client_priv);
+        let client_priv = PrivateKey::new(&mut SysRng, 2048).expect("client RSA-2048 key");
+        let client_pub = PublicKey::from(&client_priv);
         let client_priv_pem = client_priv
             .to_pkcs8_pem(LineEnding::LF)
             .expect("client priv PEM")
@@ -46,8 +46,8 @@ fn test_keys() -> &'static TestKeyMaterial {
                 .as_bytes(),
         );
 
-        let server_priv = RsaPrivateKey::new(&mut OsRng, 2048).expect("server RSA-2048 key");
-        let server_pub = RsaPublicKey::from(&server_priv);
+        let server_priv = PrivateKey::new(&mut SysRng, 2048).expect("server RSA-2048 key");
+        let server_pub = PublicKey::from(&server_priv);
         let server_pub_pem = server_pub
             .to_public_key_pem(LineEnding::LF)
             .expect("server pub PEM");
@@ -58,7 +58,7 @@ fn test_keys() -> &'static TestKeyMaterial {
                 .as_bytes(),
         );
 
-        let mtls_priv = RsaPrivateKey::new(&mut OsRng, 2048).expect("mTLS RSA-2048 key");
+        let mtls_priv = PrivateKey::new(&mut SysRng, 2048).expect("mTLS RSA-2048 key");
         let mtls_key_pem = mtls_priv
             .to_pkcs8_pem(LineEnding::LF)
             .expect("mTLS key PEM")
@@ -99,8 +99,8 @@ fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 
 /// Build a minimal valid self-signed X.509 v1 certificate PEM from a freshly generated RSA key
 /// so tests never embed static private keys in source code.
-fn generate_self_signed_cert_pem(priv_key: &RsaPrivateKey) -> String {
-    let pub_key = RsaPublicKey::from(priv_key);
+fn generate_self_signed_cert_pem(priv_key: &PrivateKey) -> String {
+    let pub_key = PublicKey::from(priv_key);
     let spki = pub_key.to_public_key_der().expect("SPKI DER");
 
     // sha256WithRSAEncryption (1.2.840.113549.1.1.11) + NULL

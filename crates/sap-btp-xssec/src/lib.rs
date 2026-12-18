@@ -37,10 +37,10 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use http_body_util::BodyExt as _;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-    use rand::rngs::OsRng;
+    use rand::rngs::SysRng;
     use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
     use rsa::traits::PublicKeyParts as _;
-    use rsa::{RsaPrivateKey, RsaPublicKey};
+    use rsa::{PrivateKey, PublicKey};
     use sap_btp_env::{BtpEnvironment, IasCredentials, XsuaaCredentials};
     use serde_json::{Value, json};
     use tower::ServiceExt as _;
@@ -58,8 +58,8 @@ mod tests {
 
     impl TestRsaKey {
         fn generate(kid: &str) -> Self {
-            let private = RsaPrivateKey::new(&mut OsRng, 2048).expect("generate 2048-bit RSA key");
-            let public = RsaPublicKey::from(&private);
+            let private = PrivateKey::new(&mut SysRng, 2048).expect("generate 2048-bit RSA key");
+            let public = PublicKey::from(&private);
 
             let private_pem = private
                 .to_pkcs8_pem(LineEnding::LF)
@@ -68,8 +68,8 @@ mod tests {
                 .to_public_key_pem(LineEnding::LF)
                 .expect("encode SPKI public PEM");
 
-            let n = URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-            let e = URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+            let n = URL_SAFE_NO_PAD.encode(public.n().to_be_bytes_trimmed_vartime());
+            let e = URL_SAFE_NO_PAD.encode(public.e().to_be_bytes_trimmed_vartime());
 
             let jwk_json = json!({
                 "kty": "RSA",
@@ -575,7 +575,7 @@ mod tests {
                 "aud": ["tutorials!t1"],
                 "exp": now_secs() + 3600,
             }),
-            &EncodingKey::from_secret(b"not-a-secret"),
+            &EncodingKey::from_secret(b"not-a-secret").unwrap(),
         )
         .unwrap();
         assert!(

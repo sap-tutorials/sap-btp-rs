@@ -22,8 +22,9 @@ use clap::Parser;
 use sap_btp_env::{BtpEnvironment, ensure_rustls_ring_provider};
 use sap_btp_observability::{LoggingConfig, correlation_id_middleware, init_logging};
 use sap_cap_edge::{
-    BlobStore, CapEdge, CapEdgeConfig, CapSupervisor, CapUpstreamProxy, DEFAULT_INTERNAL_PORT,
-    HanaBlobStore, ReadinessProbe, SupervisorConfig, run_bypass_passthrough,
+    BlobStore, CapEdge, CapEdgeConfig, CapSupervisor, CapUpstreamProxy, CoherencePoller,
+    DEFAULT_INTERNAL_PORT, DistributedRateLimitBackend, HanaBlobStore, HanaGenerationSource,
+    ReadinessProbe, RedisRateLimitBackend, SupervisorConfig, run_bypass_passthrough,
 };
 use sap_hdbhelper_pool::{HanaPool, HanaPoolConfig};
 use tokio::net::TcpListener;
@@ -73,6 +74,15 @@ struct Cli {
     /// Maximum seconds to wait for the supervised CAP child process to become ready.
     #[arg(long, env = "CAP_READINESS_TIMEOUT_SECS", default_value_t = 60)]
     readiness_timeout_secs: u64,
+
+    /// Disable automatic Redis-backed distributed rate limiting even when a BTP Redis
+    /// service binding is present (falls back to local per-instance `governor` limiting).
+    #[arg(
+        long,
+        env = "CAP_EDGE_DISABLE_REDIS_RATE_LIMIT",
+        default_value_t = false
+    )]
+    disable_redis_rate_limit: bool,
 
     /// Instant kill-switch: when `true` (or `CAP_EDGE_RS_BYPASS=true`), runs the child command
     /// directly on `$PORT` without the Rust edge proxy.
@@ -185,20 +195,13 @@ async fn main() -> ExitCode {
         }
     };
 
-    // Wire optional SAP HANA BLOB store; degrade gracefully to pure proxy + rate-limit edge if unbound.
-    let blob_store: Option<Arc<dyn BlobStore>> = if edge_config.blob_routes.is_empty() {
-        None
-    } else {
+    // Wire optional SAP HANA pool for BLOB fast-path and/or cache-generation coherence poller;
+    // degrade gracefully to pure proxy + rate-limit edge if unbound.
+    let needs_hana = !edge_config.blob_routes.is_empty() || edge_config.coherence.enabled;
+    let hana_pool: Option<HanaPool> = if needs_hana {
         let pool_cfg = HanaPoolConfig::new().with_max_size(cli.hana_pool_size);
         match HanaPool::from_btp_env(&btp_env, cli.hana_service.as_deref(), pool_cfg) {
-            Ok(pool) => {
-                info!(
-                    blob_routes = edge_config.blob_routes.len(),
-                    hana_pool_size = cli.hana_pool_size,
-                    "SAP HANA BLOB fast-path store enabled"
-                );
-                Some(Arc::new(HanaBlobStore::new(pool)))
-            }
+            Ok(pool) => Some(pool),
             Err(err) => {
                 warn!(
                     error = %err,
@@ -207,9 +210,50 @@ async fn main() -> ExitCode {
                 None
             }
         }
+    } else {
+        None
     };
 
-    let edge = match CapEdge::new(edge_config, blob_store, proxy) {
+    let blob_store: Option<Arc<dyn BlobStore>> = if edge_config.blob_routes.is_empty() {
+        None
+    } else if let Some(pool) = hana_pool.clone() {
+        info!(
+            blob_routes = edge_config.blob_routes.len(),
+            hana_pool_size = cli.hana_pool_size,
+            "SAP HANA BLOB fast-path store enabled"
+        );
+        Some(Arc::new(HanaBlobStore::new(pool)))
+    } else {
+        None
+    };
+
+    // Wire optional Redis distributed rate-limiting fail-open at boot when rate_limits are configured.
+    let redis_backend: Option<Arc<dyn DistributedRateLimitBackend>> = if !edge_config
+        .rate_limits
+        .is_empty()
+        && !cli.disable_redis_rate_limit
+    {
+        match btp_env.redis() {
+            Ok(creds) => match RedisRateLimitBackend::from_btp_credentials(&creds).await {
+                Ok(backend) => {
+                    info!("Redis distributed rate-limit backend connected");
+                    Some(Arc::new(backend))
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to connect Redis rate-limit backend at boot; failing open to local governor limiter"
+                    );
+                    None
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let mut edge = match CapEdge::new(edge_config, blob_store, proxy) {
         Ok(edge) => edge,
         Err(err) => {
             error!(error = %err, "failed to initialize CAP edge");
@@ -218,6 +262,47 @@ async fn main() -> ExitCode {
             }
             return ExitCode::from(1);
         }
+    };
+
+    if let Some(backend) = redis_backend {
+        edge = edge.with_distributed_rate_limiter(backend);
+    }
+
+    // Start HANA cache-generation coherence poller when enabled and HANA pool is available.
+    let coherence_poller: Option<CoherencePoller> = if edge.config().coherence.enabled {
+        if let Some(pool) = hana_pool {
+            match HanaGenerationSource::new(pool, &edge.config().coherence) {
+                Ok(source) => {
+                    let poll_interval =
+                        Duration::from_secs(edge.config().coherence.poll_interval_secs);
+                    info!(
+                        table = %edge.config().coherence.table,
+                        generation_key = %edge.config().coherence.generation_key,
+                        poll_interval_secs = edge.config().coherence.poll_interval_secs,
+                        "started HANA cache-generation coherence poller"
+                    );
+                    Some(CoherencePoller::spawn(
+                        edge.clone(),
+                        Arc::new(source),
+                        poll_interval,
+                    ))
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to initialize HANA cache-generation coherence source; continuing without poller"
+                    );
+                    None
+                }
+            }
+        } else {
+            warn!(
+                "coherence.enabled = true, but SAP HANA binding is unavailable; continuing without coherence poller"
+            );
+            None
+        }
+    } else {
+        None
     };
 
     // Periodic housekeeping for per-IP rate-limiter state stores.
@@ -241,6 +326,9 @@ async fn main() -> ExitCode {
         Err(err) => {
             error!(%addr, error = %err, "failed to bind CAP edge TCP listener");
             gc_task.abort();
+            if let Some(poller) = &coherence_poller {
+                poller.abort();
+            }
             if let Some(sup) = supervisor.as_mut() {
                 let _ = sup.shutdown().await;
             }
@@ -257,6 +345,8 @@ async fn main() -> ExitCode {
         blob_store_enabled = stats.blob_store_enabled,
         blob_routes = stats.blob_routes,
         rate_limit_rules = stats.rate_limit_rules,
+        distributed_rate_limit_enabled = stats.distributed_rate_limit_enabled,
+        coherence_poller_enabled = coherence_poller.is_some(),
         max_concurrent_db_reads = stats.max_concurrent_db_reads,
         "CAP data-plane edge listening"
     );
@@ -269,6 +359,9 @@ async fn main() -> ExitCode {
     .await;
 
     gc_task.abort();
+    if let Some(poller) = &coherence_poller {
+        poller.abort();
+    }
 
     if let Some(sup) = supervisor.as_mut()
         && let Err(err) = sup.shutdown().await
@@ -389,6 +482,11 @@ mod tests {
         assert_eq!(cli.upstream_url.as_deref(), Some("http://127.0.0.1:4004"));
         assert_eq!(cli.child_command, vec!["npx", "cds-serve"]);
         assert!(!cli.bypass);
+        assert!(!cli.disable_redis_rate_limit);
+
+        let cli_no_redis =
+            Cli::try_parse_from(["cap-edge-rs", "--disable-redis-rate-limit"]).unwrap();
+        assert!(cli_no_redis.disable_redis_rate_limit);
     }
 
     #[test]

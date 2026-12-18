@@ -31,5 +31,6 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rsa = { workspace = true, features = ["pkcs1v15"] }
 tokio.workspace = true
 wiremock.workspace = true

@@ -7,11 +7,11 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{Oaep, PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -94,7 +94,7 @@ pub fn ensure_pem(raw: &str, label: &str) -> String {
 }
 
 /// Parse an RSA private key from either PEM (`PRIVATE KEY` / `RSA PRIVATE KEY`) or raw base64 DER.
-pub fn parse_private_key(raw: &str) -> Result<RsaPrivateKey> {
+pub fn parse_private_key(raw: &str) -> Result<PrivateKey> {
     let pem = ensure_pem(raw, "PRIVATE KEY");
     if pem.is_empty() {
         return Err(CredStoreError::Jwe(
@@ -103,17 +103,17 @@ pub fn parse_private_key(raw: &str) -> Result<RsaPrivateKey> {
     }
 
     if pem.contains("BEGIN RSA PRIVATE KEY") {
-        return RsaPrivateKey::from_pkcs1_pem(&pem).map_err(|e| {
+        return PrivateKey::from_pkcs1_pem(&pem).map_err(|e| {
             CredStoreError::Jwe(format!("failed to parse PKCS#1 RSA private key: {e}"))
         });
     }
 
-    match RsaPrivateKey::from_pkcs8_pem(&pem) {
+    match PrivateKey::from_pkcs8_pem(&pem) {
         Ok(key) => Ok(key),
         Err(pkcs8_err) => {
             if !raw.trim().starts_with("-----BEGIN ") {
                 let pkcs1_pem = ensure_pem(raw, "RSA PRIVATE KEY");
-                if let Ok(key) = RsaPrivateKey::from_pkcs1_pem(&pkcs1_pem) {
+                if let Ok(key) = PrivateKey::from_pkcs1_pem(&pkcs1_pem) {
                     return Ok(key);
                 }
             }
@@ -125,7 +125,7 @@ pub fn parse_private_key(raw: &str) -> Result<RsaPrivateKey> {
 }
 
 /// Parse an RSA public key from either PEM (`PUBLIC KEY` / `RSA PUBLIC KEY`) or raw base64 DER.
-pub fn parse_public_key(raw: &str) -> Result<RsaPublicKey> {
+pub fn parse_public_key(raw: &str) -> Result<PublicKey> {
     let pem = ensure_pem(raw, "PUBLIC KEY");
     if pem.is_empty() {
         return Err(CredStoreError::Jwe(
@@ -134,17 +134,17 @@ pub fn parse_public_key(raw: &str) -> Result<RsaPublicKey> {
     }
 
     if pem.contains("BEGIN RSA PUBLIC KEY") {
-        return RsaPublicKey::from_pkcs1_pem(&pem).map_err(|e| {
+        return PublicKey::from_pkcs1_pem(&pem).map_err(|e| {
             CredStoreError::Jwe(format!("failed to parse PKCS#1 RSA public key: {e}"))
         });
     }
 
-    match RsaPublicKey::from_public_key_pem(&pem) {
+    match PublicKey::from_public_key_pem(&pem) {
         Ok(key) => Ok(key),
         Err(spki_err) => {
             if !raw.trim().starts_with("-----BEGIN ") {
                 let pkcs1_pem = ensure_pem(raw, "RSA PUBLIC KEY");
-                if let Ok(key) = RsaPublicKey::from_pkcs1_pem(&pkcs1_pem) {
+                if let Ok(key) = PublicKey::from_pkcs1_pem(&pkcs1_pem) {
                     return Ok(key);
                 }
             }
@@ -159,7 +159,7 @@ pub fn parse_public_key(raw: &str) -> Result<RsaPublicKey> {
 ///
 /// The protected header is serialized as `{"alg":"RSA-OAEP-256","enc":"A256GCM","iat":<unix_secs>}`
 /// and its base64url ASCII bytes are supplied as AES-256-GCM Additional Authenticated Data (AAD).
-pub fn encrypt_jwe(public_key: &RsaPublicKey, plaintext: &[u8]) -> Result<String> {
+pub fn encrypt_jwe(public_key: &PublicKey, plaintext: &[u8]) -> Result<String> {
     let iat = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| CredStoreError::Jwe(format!("system clock is before UNIX epoch: {e}")))?
@@ -167,7 +167,7 @@ pub fn encrypt_jwe(public_key: &RsaPublicKey, plaintext: &[u8]) -> Result<String
     encrypt_jwe_with_iat(public_key, plaintext, iat)
 }
 
-fn encrypt_jwe_with_iat(public_key: &RsaPublicKey, plaintext: &[u8], iat: u64) -> Result<String> {
+fn encrypt_jwe_with_iat(public_key: &PublicKey, plaintext: &[u8], iat: u64) -> Result<String> {
     let header = OutgoingJweHeader {
         alg: JWE_ALG_RSA_OAEP_256,
         enc: JWE_ENC_A256GCM,
@@ -177,13 +177,17 @@ fn encrypt_jwe_with_iat(public_key: &RsaPublicKey, plaintext: &[u8], iat: u64) -
     let protected_b64 = URL_SAFE_NO_PAD.encode(protected_json);
 
     let mut cek = Zeroizing::new([0u8; AES_256_KEY_LEN]);
-    OsRng.fill_bytes(&mut *cek);
+    SysRng
+        .try_fill_bytes(&mut *cek)
+        .map_err(|e| CredStoreError::Jwe(format!("OS CSPRNG failure generating CEK: {e}")))?;
 
     let mut iv = [0u8; AES_GCM_IV_LEN];
-    OsRng.fill_bytes(&mut iv);
+    SysRng
+        .try_fill_bytes(&mut iv)
+        .map_err(|e| CredStoreError::Jwe(format!("OS CSPRNG failure generating IV: {e}")))?;
 
     let encrypted_key = public_key
-        .encrypt(&mut OsRng, Oaep::new::<Sha256>(), &cek[..])
+        .encrypt(&mut SysRng, Oaep::<Sha256>::new(), &cek[..])
         .map_err(|e| CredStoreError::Jwe(format!("RSA-OAEP-256 key encryption failed: {e}")))?;
 
     let cipher = Aes256Gcm::new_from_slice(&cek[..])
@@ -221,7 +225,7 @@ fn encrypt_jwe_with_iat(public_key: &RsaPublicKey, plaintext: &[u8], iat: u64) -
 ///
 /// Only `alg == "RSA-OAEP-256"` AND `enc == "A256GCM"` are accepted; any other algorithm
 /// returns [`CredStoreError::UnsupportedAlgorithm`] before any key unwrap or decryption runs.
-pub fn decrypt_jwe(private_key: &RsaPrivateKey, compact_jwe: &str) -> Result<Vec<u8>> {
+pub fn decrypt_jwe(private_key: &PrivateKey, compact_jwe: &str) -> Result<Vec<u8>> {
     let trimmed = compact_jwe.trim();
     let parts: Vec<&str> = trimmed.split('.').collect();
     if parts.len() != 5 {
@@ -298,7 +302,7 @@ pub fn decrypt_jwe(private_key: &RsaPrivateKey, compact_jwe: &str) -> Result<Vec
 
     let cek = Zeroizing::new(
         private_key
-            .decrypt(Oaep::new::<Sha256>(), &encrypted_key)
+            .decrypt(Oaep::<Sha256>::new(), &encrypted_key)
             .map_err(|e| CredStoreError::Jwe(format!("RSA-OAEP-256 key decryption failed: {e}")))?,
     );
     if cek.len() != AES_256_KEY_LEN {
@@ -338,9 +342,9 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
 
-    fn generate_rsa2048_keypair() -> (RsaPrivateKey, RsaPublicKey) {
-        let priv_key = RsaPrivateKey::new(&mut OsRng, 2048).expect("generate RSA-2048 key");
-        let pub_key = RsaPublicKey::from(&priv_key);
+    fn generate_rsa2048_keypair() -> (PrivateKey, PublicKey) {
+        let priv_key = PrivateKey::new(&mut SysRng, 2048).expect("generate RSA-2048 key");
+        let pub_key = PublicKey::from(&priv_key);
         (priv_key, pub_key)
     }
 

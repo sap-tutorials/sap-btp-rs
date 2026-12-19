@@ -136,6 +136,6 @@ cf deploy mta_archives/sap-btp-rs-canary_0.1.0.mtar
 
 ---
 
-## License
+## Licensing
 
-Licensed under the [Apache License, Version 2.0](LICENSE). REUSE metadata is declared in [`REUSE.toml`](REUSE.toml).
+Copyright 2026 SAP SE or an SAP affiliate company and sap-btp-rs contributors. Please see our [LICENSE](LICENSE) for copyright and license information. Detailed information including third-party components and their licensing/copyright information is available [via the REUSE tool](https://api.reuse.software/info/github.com/sap-tutorials/sap-btp-rs).

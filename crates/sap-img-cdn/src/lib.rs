@@ -29,9 +29,10 @@ pub mod service;
 pub mod ssrf;
 
 pub use config::{
-    DEFAULT_CACHE_CONTROL, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_TTL, DEFAULT_MAX_BODY_BYTES,
-    DEFAULT_MAX_CONCURRENT_PROCESSING, DEFAULT_MAX_PIXELS, DEFAULT_MAX_RETRIES, DEFAULT_MAX_WIDTH,
-    DEFAULT_TIMEOUT, ImgCdnConfig,
+    DEFAULT_AUTHORIZE_TIMEOUT, DEFAULT_CACHE_CONTROL, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_TTL,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONCURRENT_PROCESSING, DEFAULT_MAX_PIXELS,
+    DEFAULT_MAX_RETRIES, DEFAULT_MAX_WIDTH, DEFAULT_TIMEOUT, ImgCdnConfig,
+    default_private_channel_redirects,
 };
 pub use error::{ImgCdnError, Result};
 pub use handler::{ImgCdnQuery, MEDIA_CSP, X_IMG_CDN, img_cdn_handler, img_cdn_router};
@@ -39,7 +40,8 @@ pub use process::{
     OriginSource, ProcessedImage, is_safe_image_mime, normalize_mime, process_image,
 };
 pub use service::{
-    CacheKey, ImgCdnOutcome, ImgCdnService, is_retryable_status, parse_retry_after_ms,
+    CacheKey, ImgCdnOutcome, ImgCdnService, MediaAccessDecision, is_retryable_status,
+    parse_retry_after_ms,
 };
 pub use ssrf::{
     is_private_ip, is_private_ipv4, is_private_ipv6, validate_and_resolve_url, validate_url,

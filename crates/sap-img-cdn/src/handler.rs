@@ -3,14 +3,16 @@
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::header::{
-    ACCEPT, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, VARY, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, VARY,
+    X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
 use tracing::warn;
 
+use crate::error::ImgCdnError;
 use crate::service::ImgCdnService;
 
 /// Custom response header reporting the processed format, width, and origin/cache source.
@@ -41,6 +43,7 @@ pub struct ImgCdnQuery {
 /// - `Content-Security-Policy`
 pub async fn img_cdn_handler(
     State(service): State<ImgCdnService>,
+    uri: Uri,
     Query(query): Query<ImgCdnQuery>,
     headers: HeaderMap,
 ) -> Response {
@@ -63,7 +66,7 @@ pub async fn img_cdn_handler(
         .is_some_and(|accept| accept.to_ascii_lowercase().contains("image/webp"));
 
     match service
-        .get_image(raw_url, requested_width, accepts_webp)
+        .get_image_with_headers(raw_url, requested_width, accepts_webp, Some(&headers))
         .await
     {
         Ok(outcome) => {
@@ -73,8 +76,12 @@ pub async fn img_cdn_handler(
             if let Ok(ct) = HeaderValue::from_str(&outcome.image.content_type) {
                 resp_headers.insert(CONTENT_TYPE, ct);
             }
-            if let Ok(cc) = HeaderValue::from_str(&service.config().cache_control) {
-                resp_headers.insert(CACHE_CONTROL, cc);
+            if outcome.cacheable {
+                if let Ok(cc) = HeaderValue::from_str(&service.config().cache_control) {
+                    resp_headers.insert(CACHE_CONTROL, cc);
+                }
+            } else {
+                resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
             }
             if let Ok(xh) = HeaderValue::from_str(&x_img_cdn_val) {
                 resp_headers.insert(X_IMG_CDN.clone(), xh);
@@ -84,6 +91,13 @@ pub async fn img_cdn_handler(
             resp_headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(MEDIA_CSP));
 
             (StatusCode::OK, resp_headers, outcome.image.bytes.clone()).into_response()
+        }
+        Err(ImgCdnError::PrivateChannelRedirect { prefix, .. }) => {
+            let location = match uri.query() {
+                Some(q) if !q.is_empty() => format!("{prefix}?{q}"),
+                _ => prefix,
+            };
+            redirect_response(&location)
         }
         Err(err) => {
             let status = err.http_status();
@@ -98,6 +112,16 @@ pub fn img_cdn_router(service: ImgCdnService) -> Router {
     Router::new()
         .route("/img-cdn", get(img_cdn_handler))
         .with_state(service)
+}
+
+fn redirect_response(location: &str) -> Response {
+    let Ok(loc_val) = HeaderValue::from_str(location) else {
+        return plain_error(StatusCode::FORBIDDEN, "Forbidden image source");
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(LOCATION, loc_val);
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::FOUND, headers).into_response()
 }
 
 fn plain_error(status: StatusCode, message: &'static str) -> Response {
@@ -121,7 +145,7 @@ mod tests {
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
     use sap_btp_env::SecretString;
     use tower::ServiceExt;
-    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::matchers::{header, header_exists, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -501,5 +525,615 @@ mod tests {
             resp.headers().get(&X_IMG_CDN).unwrap().to_str().unwrap(),
             "passthrough;src=origin"
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_authorize_public_cacheable_rechecks_auth_before_cache_hit() {
+        let origin = MockServer::start().await;
+        let auth = MockServer::start().await;
+        let png = make_png_bytes(64, 32);
+        let upstream_url = format!("{}/org/repo/main/public.png", origin.uri());
+
+        // Origin must be fetched only once (second request served from Moka cache).
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/public.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png, "image/png"))
+            .expect(1)
+            .mount(&origin)
+            .await;
+
+        // Authorization endpoint MUST be invoked on BOTH requests (pre-cache!).
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .and(header("cache-control", "no-store"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "allowed": true,
+                "cacheable": true,
+                "mayPersist": true
+            })))
+            .expect(2)
+            .mount(&auth)
+            .await;
+
+        let mut cfg = test_config_for(&origin, None);
+        cfg.authorize_url = Some(format!("{}/content/media-access", auth.uri()));
+        let service = ImgCdnService::new(cfg).unwrap();
+        let app = img_cdn_router(service);
+        let uri = format!("/img-cdn?{}&w=32", encode_query_param(&upstream_url));
+
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header(ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers().get(&X_IMG_CDN).unwrap().to_str().unwrap(),
+            "webp/w=32;src=origin"
+        );
+        assert_eq!(
+            r1.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            DEFAULT_CACHE_CONTROL
+        );
+
+        let r2 = app
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header(ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(
+            r2.headers().get(&X_IMG_CDN).unwrap().to_str().unwrap(),
+            "webp/w=32;src=cache"
+        );
+        assert_eq!(
+            r2.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            DEFAULT_CACHE_CONTROL
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_authorize_denied_private_channel_redirects_even_when_previously_cached() {
+        let origin = MockServer::start().await;
+        let auth = MockServer::start().await;
+        let png = make_png_bytes(64, 32);
+        let upstream_url = format!("{}/org/repo/main/promoted.png", origin.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/promoted.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png, "image/png"))
+            .expect(1)
+            .mount(&origin)
+            .await;
+
+        // First call allows and populates Moka cache.
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "allowed": true,
+                "cacheable": true
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        // Second call revokes public access and points to QA private channel.
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "allowed": false,
+                "privateChannel": "qa"
+            })))
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        let mut cfg = test_config_for(&origin, None);
+        cfg.authorize_url = Some(format!("{}/content/media-access", auth.uri()));
+        let service = ImgCdnService::new(cfg).unwrap();
+        let app = img_cdn_router(service);
+        let raw_query = format!("{}&w=32", encode_query_param(&upstream_url));
+        let uri = format!("/img-cdn?{raw_query}");
+
+        // Warm the cache.
+        let r1 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        // Now visibility changed to QA: MUST return 302 redirect, NOT cached image!
+        let r2 = app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::FOUND);
+        assert_eq!(
+            r2.headers().get(LOCATION).unwrap().to_str().unwrap(),
+            format!("/media-qa/img-cdn?{raw_query}")
+        );
+        assert_eq!(
+            r2.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_authorize_denied_without_private_channel_returns_403_without_origin() {
+        let origin = MockServer::start().await;
+        let auth = MockServer::start().await;
+        let upstream_url = format!("{}/org/repo/main/secret.png", origin.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/secret.png"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&origin)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "allowed": false
+            })))
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        let mut cfg = test_config_for(&origin, None);
+        cfg.authorize_url = Some(format!("{}/content/media-access", auth.uri()));
+        let service = ImgCdnService::new(cfg).unwrap();
+        let app = img_cdn_router(service);
+        let uri = format!("/img-cdn?{}", encode_query_param(&upstream_url));
+
+        let resp = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_authorize_500_and_unreachable_fail_closed_never_leaking_cache() {
+        let origin = MockServer::start().await;
+        let auth = MockServer::start().await;
+        let png = make_png_bytes(48, 48);
+        let upstream_url = format!("{}/org/repo/main/failclosed.png", origin.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/failclosed.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png, "image/png"))
+            .expect(1)
+            .mount(&origin)
+            .await;
+
+        // 1st call: allowed -> populates cache
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "allowed": true
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        // 2nd call: authorize returns 500 -> must fail closed 502 (never serve cached image)
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        // 3rd call: authorize returns 401 -> preserve 401
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        // 4th call: authorize returns 403 -> preserve 403
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(403))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        // 5th call: authorize returns 404 -> preserve 404
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        // 6th call: authorize times out -> fail closed 502 (never serve cached image)
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "allowed": true }))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        let mut cfg = test_config_for(&origin, None);
+        cfg.authorize_url = Some(format!("{}/content/media-access", auth.uri()));
+        cfg.authorize_timeout = Duration::from_millis(100);
+        let service = ImgCdnService::new(cfg).unwrap();
+        let app = img_cdn_router(service);
+        let uri = format!("/img-cdn?{}", encode_query_param(&upstream_url));
+
+        // 1. Warm cache
+        let r1 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        // 2. 500 -> 502 fail closed
+        let r2 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            r2.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
+        );
+
+        // 3. 401 preserved
+        let r3 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            r3.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
+        );
+
+        // 4. 403 preserved
+        let r4 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            r4.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
+        );
+
+        // 5. 404 preserved
+        let r5 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r5.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            r5.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
+        );
+
+        // 6. Authorize timeout -> fails closed 502, never leaks cached image
+        let r6 = app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r6.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            r6.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
+        );
+
+        // 7. Unreachable authorize endpoint (closed loopback port) -> fails closed 502, never hits origin
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let mut dead_cfg = test_config_for(&origin, None);
+        dead_cfg.authorize_url = Some(format!("http://127.0.0.1:{dead_port}/content/media-access"));
+        let dead_app = img_cdn_router(ImgCdnService::new(dead_cfg).unwrap());
+        let r7 = dead_app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r7.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            r7.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_authorize_non_cacheable_and_no_persist_bypasses_cache_and_skips_heal() {
+        let origin = MockServer::start().await;
+        let store = MockServer::start().await;
+        let auth = MockServer::start().await;
+        let png = make_png_bytes(64, 64);
+        let upstream_url = format!("{}/org/repo/main/ephemeral.png", origin.uri());
+
+        // Store misses on both calls.
+        Mock::given(method("GET"))
+            .and(path("/content/image-source"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&store)
+            .await;
+
+        // Heal POST MUST NOT be invoked when mayPersist is false!
+        Mock::given(method("POST"))
+            .and(path("/content/image"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&store)
+            .await;
+
+        // Origin MUST be called twice because cacheable: false bypasses Moka cache!
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/ephemeral.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png, "image/png"))
+            .expect(2)
+            .mount(&origin)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "allowed": true,
+                "cacheable": false,
+                "mayPersist": false
+            })))
+            .expect(2)
+            .mount(&auth)
+            .await;
+
+        let mut cfg = test_config_for(&origin, Some(&store));
+        cfg.heal_enabled = true;
+        cfg.heal_api_key = Some(SecretString::new("heal-secret"));
+        cfg.authorize_url = Some(format!("{}/content/media-access", auth.uri()));
+
+        let service = ImgCdnService::new(cfg).unwrap();
+        let app = img_cdn_router(service);
+        let uri = format!("/img-cdn?{}", encode_query_param(&upstream_url));
+
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+                "private, no-store"
+            );
+            assert_eq!(
+                resp.headers().get(&X_IMG_CDN).unwrap().to_str().unwrap(),
+                "passthrough;src=origin"
+            );
+        }
+
+        // Wait briefly to confirm no background heal POST fires.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    #[tokio::test]
+    async fn e2e_authorize_fallback_channel_redirects_on_origin_404() {
+        let origin = MockServer::start().await;
+        let auth = MockServer::start().await;
+        let upstream_url = format!("{}/org/repo/main/prerelease-only.png", origin.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/prerelease-only.png"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&origin)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "allowed": true,
+                "fallbackChannel": "prerelease"
+            })))
+            .expect(1)
+            .mount(&auth)
+            .await;
+
+        let mut cfg = test_config_for(&origin, None);
+        cfg.authorize_url = Some(format!("{}/content/media-access", auth.uri()));
+        let service = ImgCdnService::new(cfg).unwrap();
+        let app = img_cdn_router(service);
+        let raw_query = format!("{}&w=640", encode_query_param(&upstream_url));
+        let uri = format!("/img-cdn?{raw_query}");
+
+        let resp = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get(LOCATION).unwrap().to_str().unwrap(),
+            format!("/media-prerelease/img-cdn?{raw_query}")
+        );
+        assert_eq!(
+            resp.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_authorize_ssrf_blocks_before_calling_authorize_endpoint() {
+        let origin = MockServer::start().await;
+        let auth = MockServer::start().await;
+
+        // Authorization endpoint MUST NOT be invoked for invalid or disallowed URLs.
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&auth)
+            .await;
+
+        let mut cfg = test_config_for(&origin, None);
+        cfg.authorize_url = Some(format!("{}/content/media-access", auth.uri()));
+        let service = ImgCdnService::new(cfg).unwrap();
+        let app = img_cdn_router(service);
+
+        // Malformed URL -> 400
+        let r_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/img-cdn?u=not-a-valid-url")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Disallowed host -> 403
+        let r_ssrf = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/img-cdn?{}",
+                        encode_query_param("https://evil.example.com/img.png")
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ssrf.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn e2e_authorize_auth_header_forwarding_respects_config_flag() {
+        let origin = MockServer::start().await;
+        let auth_anon = MockServer::start().await;
+        let auth_fwd = MockServer::start().await;
+        let png = make_png_bytes(32, 32);
+        let upstream_url = format!("{}/org/repo/main/headers.png", origin.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/headers.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png, "image/png"))
+            .expect(2)
+            .mount(&origin)
+            .await;
+
+        // Anonymous mode: MUST NOT receive Cookie or Authorization.
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "allowed": true
+            })))
+            .expect(1)
+            .mount(&auth_anon)
+            .await;
+
+        // Forwarding mode: MUST receive both Cookie and Authorization.
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", upstream_url.as_str()))
+            .and(header("authorization", "Bearer user-jwt"))
+            .and(header("cookie", "JSESSIONID=abc123"))
+            .and(header_exists("cache-control"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "allowed": true
+            })))
+            .expect(1)
+            .mount(&auth_fwd)
+            .await;
+
+        let uri = format!("/img-cdn?{}", encode_query_param(&upstream_url));
+
+        // 1. Default forward_auth_headers_to_authorize = false
+        let mut cfg_anon = test_config_for(&origin, None);
+        cfg_anon.authorize_url = Some(format!("{}/content/media-access", auth_anon.uri()));
+        let app_anon = img_cdn_router(ImgCdnService::new(cfg_anon).unwrap());
+        let r_anon = app_anon
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", "Bearer user-jwt")
+                    .header("cookie", "JSESSIONID=abc123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_anon.status(), StatusCode::OK);
+        let received = auth_anon.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert!(received[0].headers.get("authorization").is_none());
+        assert!(received[0].headers.get("cookie").is_none());
+
+        // 2. forward_auth_headers_to_authorize = true
+        let mut cfg_fwd = test_config_for(&origin, None);
+        cfg_fwd.authorize_url = Some(format!("{}/content/media-access", auth_fwd.uri()));
+        cfg_fwd.forward_auth_headers_to_authorize = true;
+        let app_fwd = img_cdn_router(ImgCdnService::new(cfg_fwd).unwrap());
+        let r_fwd = app_fwd
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", "Bearer user-jwt")
+                    .header("cookie", "JSESSIONID=abc123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_fwd.status(), StatusCode::OK);
     }
 }

@@ -55,8 +55,8 @@ pub use error::{CapEdgeError, Result};
 pub use proxy::CapUpstreamProxy;
 pub use rate_limit::{
     DEFAULT_REDIS_RATE_LIMIT_TIMEOUT, DistributedRateLimitBackend, DistributedWindowStatus,
-    EdgeRateLimiter, RateLimitBackendFuture, RateLimitDecision, RedisRateLimitBackend,
-    extract_client_ip, too_many_requests_response,
+    EdgeRateLimiter, RATE_LIMIT_LUA_SCRIPT, RateLimitBackendFuture, RateLimitDecision,
+    RedisRateLimitBackend, extract_client_ip, is_cluster_enabled_info, too_many_requests_response,
 };
 pub use supervisor::{
     CapSupervisor, DEFAULT_INTERNAL_PORT, ReadinessProbe, SupervisorConfig, run_bypass_passthrough,

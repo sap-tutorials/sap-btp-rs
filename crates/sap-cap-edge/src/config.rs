@@ -1,6 +1,6 @@
 //! Declarative configuration for `sap-cap-edge` (loadable from `cap-edge.toml`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -225,6 +225,19 @@ pub struct BlobRouteConfig {
     /// cache and forward directly to CAP `cds-serve` (default `["INACTIVE"]`).
     #[serde(default = "default_bypass_status_values")]
     pub bypass_status_values: Vec<String>,
+
+    /// Exact allow-list mapping canonicalized relative routes (e.g. `"/" => "page-index"`,
+    /// `"/browse/" => "page-browse"`, `"/sitemap.xml" => "page-sitemap.xml"`) to HANA lookup keys.
+    /// When non-empty, only routes present in this map hit the HANA BLOB fast-path; all other
+    /// paths under `path_prefix` return `None` from [`Self::match_key`] and pass through to CAP.
+    #[serde(default)]
+    pub key_map: HashMap<String, String>,
+
+    /// When `true` (default), a HANA BLOB miss forwards the request cleanly to CAP `cds-serve`
+    /// (preserving CAP's baked page-fallback snapshots, styled 404s, and slug-rename redirects).
+    /// When `false`, a HANA BLOB miss returns `404 Not Found` directly from the Rust edge.
+    #[serde(default = "default_true")]
+    pub passthrough_on_miss: bool,
 }
 
 impl BlobRouteConfig {
@@ -254,12 +267,17 @@ impl BlobRouteConfig {
             bypass_visibility_values: default_bypass_visibility_values(),
             status_column: None,
             bypass_status_values: default_bypass_status_values(),
+            key_map: HashMap::new(),
+            passthrough_on_miss: true,
         }
     }
 
-    /// Validate path prefix, response header templates, and all SQL table/column identifiers on this route.
+    /// Validate path prefix, response header templates, key_map entries, and all SQL table/column identifiers on this route.
     pub fn validate(&self) -> Result<()> {
-        if !self.path_prefix.starts_with('/') || self.path_prefix.len() < 2 {
+        if !self.path_prefix.starts_with('/')
+            || self.path_prefix.len() < 2
+            || self.path_prefix.trim_end_matches('/').is_empty()
+        {
             return Err(CapEdgeError::Config(format!(
                 "blob route path_prefix must start with '/' and be non-root: {:?}",
                 self.path_prefix
@@ -272,6 +290,16 @@ impl BlobRouteConfig {
             if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
                 return Err(CapEdgeError::Config(format!(
                     "response_headers value for {name:?} contains forbidden control characters"
+                )));
+            }
+        }
+        for (route_key, slug) in &self.key_map {
+            if route_key.trim().is_empty()
+                || slug.trim().is_empty()
+                || slug.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(CapEdgeError::Config(format!(
+                    "invalid key_map entry ({route_key:?} => {slug:?}): route and slug must be non-empty and free of control characters"
                 )));
             }
         }
@@ -341,10 +369,37 @@ impl BlobRouteConfig {
 
     /// Match a request URI path against this route and extract the BLOB lookup key.
     ///
-    /// Returns `None` if the path does not match `path_prefix`, has an empty key,
-    /// or contains unsafe path traversal/control characters.
+    /// - When [`Self::key_map`] is empty, extracts the direct slug after `path_prefix`.
+    /// - When [`Self::key_map`] is non-empty, strips `path_prefix` (matching both bare
+    ///   `/prefix` and `/prefix/...`), rejects `..`, `\`, and control characters, canonicalizes
+    ///   the relative route identically to `packages/core/page-key-map.js#canonicalizeRoute`,
+    ///   and returns the mapped HANA lookup key only when present in `key_map`.
+    ///
+    /// Returns `None` if the path does not match `path_prefix`, is not allow-listed in
+    /// `key_map`, has an empty key, or contains unsafe path traversal/control characters.
     #[must_use]
-    pub fn match_key<'a>(&self, path: &'a str) -> Option<&'a str> {
+    pub fn match_key<'a>(&'a self, path: &'a str) -> Option<&'a str> {
+        if !self.key_map.is_empty() {
+            let base_prefix = self.path_prefix.trim_end_matches('/');
+            let after = path.strip_prefix(base_prefix)?;
+            let canonical = if after.is_empty() {
+                "/".to_string()
+            } else if after.starts_with('/') {
+                canonicalize_route(after)?
+            } else if after.starts_with('?') || after.starts_with('#') {
+                if after.contains("..")
+                    || after.contains('\\')
+                    || after.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
+                    return None;
+                }
+                "/".to_string()
+            } else {
+                return None;
+            };
+            return self.key_map.get(&canonical).map(String::as_str);
+        }
+
         let rest = if self.path_prefix.ends_with('/') {
             path.strip_prefix(&self.path_prefix)?
         } else {
@@ -615,6 +670,46 @@ fn default_invalidate_endpoint() -> Option<String> {
     Some(DEFAULT_INVALIDATE_ENDPOINT.to_string())
 }
 
+/// Canonicalize a relative route identically to `packages/core/page-key-map.js#canonicalizeRoute`:
+/// reject `..`, `\`, and ASCII control characters; strip `?query` and `#fragment`;
+/// lowercase ASCII; ensure a leading `/`; and for extensionless routes (not ending in
+/// `\.[a-z0-9]+`) ensure a trailing `/`.
+fn canonicalize_route(input: &str) -> Option<String> {
+    if input.is_empty()
+        || input.contains("..")
+        || input.contains('\\')
+        || input.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let stripped = input
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("");
+    let mut canonical = stripped.to_ascii_lowercase();
+    if !canonical.starts_with('/') {
+        canonical.insert(0, '/');
+    }
+    if !has_ascii_extension(&canonical) && !canonical.ends_with('/') {
+        canonical.push('/');
+    }
+    Some(canonical)
+}
+
+/// Return `true` when `lower_path` ends with `\.[a-z0-9]+` (matching JS `/\.[a-z0-9]+$/`).
+fn has_ascii_extension(lower_path: &str) -> bool {
+    let Some((_, ext)) = lower_path.rsplit_once('.') else {
+        return false;
+    };
+    !ext.is_empty()
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,5 +874,122 @@ value_column = "VALUE' OR '1'='1"
                 "expected InvalidSqlIdentifier for:\n{bad_toml}\ngot: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn key_map_allow_list_canonicalizes_and_rejects_unmapped_or_unsafe_paths() {
+        let toml = r#"
+[[blob_routes]]
+path_prefix = "/content/pages/"
+table = "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT"
+passthrough_on_miss = true
+
+[blob_routes.key_map]
+"/" = "page-index"
+"/browse/" = "page-browse"
+"/teched/schedule/" = "page-teched-schedule"
+"/sitemap.xml" = "page-sitemap.xml"
+"/llms-full.txt" = "page-llms-full.txt"
+"#;
+        let cfg = CapEdgeConfig::from_toml_str(toml).expect("valid key_map config");
+        let route = &cfg.blob_routes[0];
+        assert!(route.passthrough_on_miss);
+
+        // Bare prefix (no trailing slash) and prefix with trailing slash both resolve to "/" -> "page-index".
+        assert_eq!(route.match_key("/content/pages"), Some("page-index"));
+        assert_eq!(route.match_key("/content/pages/"), Some("page-index"));
+        assert_eq!(
+            route.match_key("/content/pages?ref=nav"),
+            Some("page-index")
+        );
+
+        // Case-insensitive + optional trailing slash canonicalization for extensionless routes.
+        assert_eq!(
+            route.match_key("/content/pages/browse"),
+            Some("page-browse")
+        );
+        assert_eq!(
+            route.match_key("/content/pages/browse/"),
+            Some("page-browse")
+        );
+        assert_eq!(
+            route.match_key("/content/pages/BROWSE"),
+            Some("page-browse")
+        );
+        assert_eq!(
+            route.match_key("/content/pages/BROWSE?tab=all#top"),
+            Some("page-browse")
+        );
+        assert_eq!(
+            route.match_key("/content/pages/TechEd/Schedule"),
+            Some("page-teched-schedule")
+        );
+
+        // Extension routes stay without trailing slash.
+        assert_eq!(
+            route.match_key("/content/pages/sitemap.xml"),
+            Some("page-sitemap.xml")
+        );
+        assert_eq!(
+            route.match_key("/content/pages/SITEMAP.XML"),
+            Some("page-sitemap.xml")
+        );
+        assert_eq!(
+            route.match_key("/content/pages/llms-full.txt"),
+            Some("page-llms-full.txt")
+        );
+
+        // Unmapped routes (including index.html & sibling prefixes) return None so they pass through to CAP.
+        assert_eq!(route.match_key("/content/pages/browse/index.html"), None);
+        assert_eq!(route.match_key("/content/pages/unknown"), None);
+        assert_eq!(route.match_key("/content/pages-other/browse"), None);
+        assert_eq!(route.match_key("/content/tutorials/cap-intro"), None);
+
+        // Traversal, backslashes, and control chars are rejected outright.
+        assert_eq!(route.match_key("/content/pages/../secret"), None);
+        assert_eq!(route.match_key("/content/pages/browse\\..\\"), None);
+        assert_eq!(route.match_key("/content/pages/foo\\bar"), None);
+        assert_eq!(route.match_key("/content/pages/browse\x00"), None);
+        assert_eq!(route.match_key("/content/pages/browse\x1f"), None);
+        assert_eq!(route.match_key("/content/pages/browse\x7f"), None);
+        assert_eq!(route.match_key("/content/pages?q=.."), None);
+
+        // Also works identically when path_prefix omits the trailing slash.
+        let mut no_slash_route = route.clone();
+        no_slash_route.path_prefix = "/content/pages".to_string();
+        assert_eq!(
+            no_slash_route.match_key("/content/pages"),
+            Some("page-index")
+        );
+        assert_eq!(
+            no_slash_route.match_key("/content/pages/"),
+            Some("page-index")
+        );
+        assert_eq!(
+            no_slash_route.match_key("/content/pages/BROWSE"),
+            Some("page-browse")
+        );
+        assert_eq!(
+            no_slash_route.match_key("/content/pages/sitemap.xml"),
+            Some("page-sitemap.xml")
+        );
+        assert_eq!(no_slash_route.match_key("/content/pages-other"), None);
+    }
+
+    #[test]
+    fn parses_passthrough_on_miss_explicit_false_and_default_true() {
+        let toml = r#"
+[[blob_routes]]
+path_prefix = "/content/pages"
+table = "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT"
+
+[[blob_routes]]
+path_prefix = "/content/strict/"
+table = "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT"
+passthrough_on_miss = false
+"#;
+        let cfg = CapEdgeConfig::from_toml_str(toml).expect("valid config");
+        assert!(cfg.blob_routes[0].passthrough_on_miss);
+        assert!(!cfg.blob_routes[1].passthrough_on_miss);
     }
 }

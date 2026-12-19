@@ -8,13 +8,14 @@
 //! tight 150 ms timeout and **fails open seamlessly to the local `governor` limiter** on any
 //! Redis error or timeout so a Redis hiccup never disrupts traffic.
 
+use std::env;
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -34,6 +35,27 @@ pub const DEFAULT_REDIS_RATE_LIMIT_TIMEOUT: Duration = Duration::from_millis(150
 
 /// Default boot-time connect timeout for establishing the Redis connection manager (3 s).
 const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Timeout for the boot-time `INFO cluster` auto-detection probe (500 ms).
+const REDIS_CLUSTER_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Environment variable allowing operators to force or disable Redis Cluster Mode (`true` / `false`).
+const REDIS_CLUSTER_ENV_VAR: &str = "CAP_EDGE_REDIS_CLUSTER";
+
+/// Atomic fixed-window rate-limit Lua script executed via `EVALSHA`/`EVAL` on `KEYS[1]`.
+///
+/// Compatible with both Redis 6 and Redis 7, and 100% single-slot safe in Redis Cluster Mode
+/// (unlike Redis-7-only `PEXPIRE ... NX` or multi-command `MULTI`/`EXEC` pipelines).
+pub const RATE_LIMIT_LUA_SCRIPT: &str = "\
+local c = redis.call('INCR', KEYS[1])
+if c == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+local ttl = redis.call('PTTL', KEYS[1])
+return {c, ttl}";
+
+static RATE_LIMIT_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(RATE_LIMIT_LUA_SCRIPT));
 
 /// Fixed rate-limit window duration in milliseconds (1 minute).
 const FIXED_WINDOW_MS: u64 = 60_000;
@@ -63,32 +85,43 @@ pub trait DistributedRateLimitBackend: Send + Sync + fmt::Debug {
     fn increment_window<'a>(&'a self, key: &'a str, window_ms: u64) -> RateLimitBackendFuture<'a>;
 }
 
-/// Redis-backed distributed rate-limit backend using `redis::aio::ConnectionManager`.
+#[derive(Clone)]
+enum RedisConn {
+    Standalone(redis::aio::ConnectionManager),
+    Cluster(redis::cluster_async::ClusterConnection),
+}
+
+/// Redis-backed distributed rate-limit backend supporting both standalone
+/// (`redis::aio::ConnectionManager`) and Cluster Mode (`redis::cluster_async::ClusterConnection`).
 ///
-/// Executes an atomic `MULTI`/`EXEC` pipeline (`INCR` + `PEXPIRE <key> 60000 NX` + `PTTL`)
-/// bounded by a tight command timeout (default 150 ms).
+/// Executes a single-key atomic Lua `EVALSHA`/`EVAL` script ([`RATE_LIMIT_LUA_SCRIPT`])
+/// compatible with both Redis 6 and Redis 7 (standalone and Cluster Mode), bounded by a
+/// tight command timeout (default 150 ms).
 #[derive(Clone)]
 pub struct RedisRateLimitBackend {
-    manager: redis::aio::ConnectionManager,
+    conn: RedisConn,
     timeout: Duration,
 }
 
 impl fmt::Debug for RedisRateLimitBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RedisRateLimitBackend")
+            .field("cluster", &self.is_cluster())
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
 
 impl RedisRateLimitBackend {
-    /// Connect to Redis using SAP BTP [`RedisCredentials`] (handling `rediss://` TLS and auth).
+    /// Connect to Redis using SAP BTP [`RedisCredentials`] (handling `rediss://` TLS, auth,
+    /// `cluster_mode`, `CAP_EDGE_REDIS_CLUSTER`, and automatic `INFO cluster` detection).
     pub async fn from_btp_credentials(creds: &RedisCredentials) -> Result<Self> {
         let url = build_redis_url(creds)?;
-        Self::from_url(&url).await
+        let force_cluster = if creds.cluster_mode { Some(true) } else { None };
+        Self::from_url_auto(&url, force_cluster).await
     }
 
-    /// Connect to Redis using an explicit `redis://` or `rediss://` connection URL.
+    /// Connect to standalone Redis using an explicit `redis://` or `rediss://` connection URL.
     pub async fn from_url(redis_url: &str) -> Result<Self> {
         ensure_rustls_ring_provider();
 
@@ -117,9 +150,92 @@ impl RedisRateLimitBackend {
         })?;
 
         Ok(Self {
-            manager,
+            conn: RedisConn::Standalone(manager),
             timeout: DEFAULT_REDIS_RATE_LIMIT_TIMEOUT,
         })
+    }
+
+    /// Connect to a Redis Cluster using an explicit `redis://` or `rediss://` seed URL.
+    pub async fn from_cluster_url(redis_url: &str) -> Result<Self> {
+        ensure_rustls_ring_provider();
+
+        let client = redis::cluster::ClusterClientBuilder::new(vec![redis_url])
+            .connection_timeout(REDIS_CONNECT_TIMEOUT)
+            .response_timeout(DEFAULT_REDIS_RATE_LIMIT_TIMEOUT)
+            .retries(1)
+            .build()
+            .map_err(|err| {
+                CapEdgeError::Config(format!(
+                    "invalid Redis cluster rate-limit client config: {err}"
+                ))
+            })?;
+
+        let cluster_conn =
+            tokio::time::timeout(REDIS_CONNECT_TIMEOUT, client.get_async_connection())
+                .await
+                .map_err(|_| {
+                    CapEdgeError::Upstream(format!(
+                        "timed out after {} ms connecting to Redis cluster rate-limit backend",
+                        REDIS_CONNECT_TIMEOUT.as_millis()
+                    ))
+                })?
+                .map_err(|err| {
+                    CapEdgeError::Upstream(format!(
+                        "failed to connect Redis cluster rate-limit backend: {err}"
+                    ))
+                })?;
+
+        Ok(Self {
+            conn: RedisConn::Cluster(cluster_conn),
+            timeout: DEFAULT_REDIS_RATE_LIMIT_TIMEOUT,
+        })
+    }
+
+    /// Connect to Redis with optional Cluster Mode override or automatic `INFO cluster` detection.
+    ///
+    /// - `Some(true)` (or `CAP_EDGE_REDIS_CLUSTER=true` when `force_cluster` is `None`):
+    ///   connects directly via [`Self::from_cluster_url`].
+    /// - `Some(false)` (or `CAP_EDGE_REDIS_CLUSTER=false` when `force_cluster` is `None`):
+    ///   connects directly via standalone [`Self::from_url`].
+    /// - `None`: connects standalone first and probes `INFO cluster` (500 ms timeout); if the
+    ///   server reports `cluster_enabled:1`, transparently switches to [`Self::from_cluster_url`].
+    pub async fn from_url_auto(redis_url: &str, force_cluster: Option<bool>) -> Result<Self> {
+        match force_cluster.or_else(redis_cluster_env_override) {
+            Some(true) => return Self::from_cluster_url(redis_url).await,
+            Some(false) => return Self::from_url(redis_url).await,
+            None => {}
+        }
+
+        let standalone = Self::from_url(redis_url).await?;
+        let mut probe_conn = match &standalone.conn {
+            RedisConn::Standalone(mgr) => mgr.clone(),
+            RedisConn::Cluster(_) => return Ok(standalone),
+        };
+
+        let probe_result = tokio::time::timeout(
+            REDIS_CLUSTER_PROBE_TIMEOUT,
+            redis::cmd("INFO")
+                .arg("cluster")
+                .query_async::<String>(&mut probe_conn),
+        )
+        .await;
+
+        if let Ok(Ok(info)) = probe_result
+            && is_cluster_enabled_info(&info)
+        {
+            tracing::debug!(
+                "detected Redis Cluster Mode (cluster_enabled:1); switching to ClusterConnection"
+            );
+            return Self::from_cluster_url(redis_url).await;
+        }
+
+        Ok(standalone)
+    }
+
+    /// Return `true` if connected in Redis Cluster Mode, or `false` for standalone mode.
+    #[must_use]
+    pub fn is_cluster(&self) -> bool {
+        matches!(self.conn, RedisConn::Cluster(_))
     }
 
     /// Override the per-command Redis timeout (default `150ms`).
@@ -138,32 +254,44 @@ impl RedisRateLimitBackend {
 
 impl DistributedRateLimitBackend for RedisRateLimitBackend {
     fn increment_window<'a>(&'a self, key: &'a str, window_ms: u64) -> RateLimitBackendFuture<'a> {
-        let mut conn = self.manager.clone();
+        let conn = self.conn.clone();
         let timeout = self.timeout;
         Box::pin(async move {
-            let mut pipe = redis::pipe();
-            pipe.atomic()
-                .cmd("INCR")
-                .arg(key)
-                .cmd("PEXPIRE")
-                .arg(key)
-                .arg(window_ms)
-                .arg("NX")
-                .cmd("PTTL")
-                .arg(key);
+            let mut invocation = RATE_LIMIT_SCRIPT.key(key);
+            invocation.arg(window_ms);
 
-            let (count, _expire_applied, pttl): (u64, i64, i64) =
-                tokio::time::timeout(timeout, pipe.query_async(&mut conn))
-                    .await
-                    .map_err(|_| {
-                        CapEdgeError::Upstream(format!(
-                            "Redis rate-limit check timed out after {} ms",
-                            timeout.as_millis()
-                        ))
-                    })?
-                    .map_err(|err| {
-                        CapEdgeError::Upstream(format!("Redis rate-limit command failed: {err}"))
-                    })?;
+            let (count, pttl): (u64, i64) = match conn {
+                RedisConn::Standalone(mut mgr) => {
+                    tokio::time::timeout(timeout, invocation.invoke_async(&mut mgr))
+                        .await
+                        .map_err(|_| {
+                            CapEdgeError::Upstream(format!(
+                                "Redis rate-limit check timed out after {} ms",
+                                timeout.as_millis()
+                            ))
+                        })?
+                        .map_err(|err| {
+                            CapEdgeError::Upstream(format!(
+                                "Redis rate-limit command failed: {err}"
+                            ))
+                        })?
+                }
+                RedisConn::Cluster(mut cluster) => {
+                    tokio::time::timeout(timeout, invocation.invoke_async(&mut cluster))
+                        .await
+                        .map_err(|_| {
+                            CapEdgeError::Upstream(format!(
+                                "Redis cluster rate-limit check timed out after {} ms",
+                                timeout.as_millis()
+                            ))
+                        })?
+                        .map_err(|err| {
+                            CapEdgeError::Upstream(format!(
+                                "Redis cluster rate-limit command failed: {err}"
+                            ))
+                        })?
+                }
+            };
 
             let ttl_ms = if pttl > 0 {
                 u64::try_from(pttl).unwrap_or(window_ms)
@@ -173,6 +301,30 @@ impl DistributedRateLimitBackend for RedisRateLimitBackend {
 
             Ok(DistributedWindowStatus { count, ttl_ms })
         })
+    }
+}
+
+/// Parse a Redis `INFO cluster` response and return `true` if `cluster_enabled:1` is present.
+#[must_use]
+pub fn is_cluster_enabled_info(info: &str) -> bool {
+    info.lines().any(|line| {
+        line.trim()
+            .strip_prefix("cluster_enabled:")
+            .is_some_and(|val| val.trim() == "1")
+    })
+}
+
+fn redis_cluster_env_override() -> Option<bool> {
+    env::var(REDIS_CLUSTER_ENV_VAR)
+        .ok()
+        .and_then(|raw| parse_cluster_env_value(&raw))
+}
+
+fn parse_cluster_env_value(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -555,6 +707,7 @@ mod tests {
             password: SecretString::new("p@ss/w:rd"),
             uri: None,
             tls: true,
+            cluster_mode: false,
         };
         let url = build_redis_url(&creds).unwrap();
         assert_eq!(url, "rediss://:p%40ss%2Fw%3Ard@redis.btp.internal:6380");
@@ -565,9 +718,53 @@ mod tests {
             password: SecretString::default(),
             uri: Some(SecretString::new("redis://:secret@cache.example:6379")),
             tls: true,
+            cluster_mode: true,
         };
         let upgraded = build_redis_url(&uri_creds).unwrap();
         assert_eq!(upgraded, "rediss://:secret@cache.example:6379");
+    }
+
+    #[test]
+    fn lua_rate_limit_script_is_redis6_and_cluster_compatible() {
+        assert!(RATE_LIMIT_LUA_SCRIPT.contains("redis.call('INCR', KEYS[1])"));
+        assert!(RATE_LIMIT_LUA_SCRIPT.contains("if c == 1 then"));
+        assert!(RATE_LIMIT_LUA_SCRIPT.contains("redis.call('PEXPIRE', KEYS[1], ARGV[1])"));
+        assert!(RATE_LIMIT_LUA_SCRIPT.contains("redis.call('PTTL', KEYS[1])"));
+        assert!(RATE_LIMIT_LUA_SCRIPT.contains("return {c, ttl}"));
+        // Must NOT rely on Redis 7-only `PEXPIRE ... NX` or multi-key access.
+        assert!(!RATE_LIMIT_LUA_SCRIPT.contains("'NX'"));
+        assert!(!RATE_LIMIT_LUA_SCRIPT.contains("KEYS[2]"));
+        assert_eq!(RATE_LIMIT_SCRIPT.get_hash().len(), 40);
+    }
+
+    #[test]
+    fn detects_cluster_enabled_from_info_cluster_output() {
+        assert!(is_cluster_enabled_info("cluster_enabled:1\r\n"));
+        assert!(is_cluster_enabled_info(
+            "# Cluster\r\ncluster_enabled:1\r\n"
+        ));
+        assert!(is_cluster_enabled_info("# Cluster\ncluster_enabled: 1 \n"));
+        assert!(!is_cluster_enabled_info("cluster_enabled:0\r\n"));
+        assert!(!is_cluster_enabled_info(
+            "# Cluster\r\ncluster_enabled:0\r\n"
+        ));
+        assert!(!is_cluster_enabled_info("cluster_enabled:10\r\n"));
+        assert!(!is_cluster_enabled_info(""));
+    }
+
+    #[test]
+    fn parses_cluster_env_override_values() {
+        assert_eq!(parse_cluster_env_value("true"), Some(true));
+        assert_eq!(parse_cluster_env_value("TRUE"), Some(true));
+        assert_eq!(parse_cluster_env_value("1"), Some(true));
+        assert_eq!(parse_cluster_env_value("yes"), Some(true));
+        assert_eq!(parse_cluster_env_value("on"), Some(true));
+        assert_eq!(parse_cluster_env_value("false"), Some(false));
+        assert_eq!(parse_cluster_env_value("0"), Some(false));
+        assert_eq!(parse_cluster_env_value("no"), Some(false));
+        assert_eq!(parse_cluster_env_value("off"), Some(false));
+        assert_eq!(parse_cluster_env_value(""), None);
+        assert_eq!(parse_cluster_env_value("auto"), None);
     }
 
     #[test]

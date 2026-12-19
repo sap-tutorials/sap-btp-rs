@@ -1,5 +1,6 @@
 //! Configuration for the `sap-img-cdn` image optimization pipeline.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use sap_btp_env::SecretString;
@@ -25,11 +26,26 @@ pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// Default per-request upstream HTTP timeout (12 seconds).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// Default timeout for pre-cache media authorization calls (5 seconds).
+pub const DEFAULT_AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Default retry count for transient `429` / `5xx` upstream responses.
 pub const DEFAULT_MAX_RETRIES: usize = 2;
 
 /// Default maximum concurrent CPU-bound image processing tasks.
 pub const DEFAULT_MAX_CONCURRENT_PROCESSING: usize = 8;
+
+/// Build the default private channel redirect map (`qa` and `prerelease`).
+#[must_use]
+pub fn default_private_channel_redirects() -> HashMap<String, String> {
+    HashMap::from([
+        ("qa".to_string(), "/media-qa/img-cdn".to_string()),
+        (
+            "prerelease".to_string(),
+            "/media-prerelease/img-cdn".to_string(),
+        ),
+    ])
+}
 
 /// Configuration for [`crate::ImgCdnService`].
 #[derive(Debug, Clone)]
@@ -107,6 +123,30 @@ pub struct ImgCdnConfig {
     /// **SECURITY:** Must remain `false` in production. Only set `true` in unit tests
     /// targeting a local mock server (such as `wiremock`).
     pub allow_private_ips: bool,
+
+    /// Optional full base URL + path for pre-cache media authorization
+    /// (for example, `https://srv-api/content/media-access`).
+    ///
+    /// When set, `GET {authorize_url}?u={url_encoded_canonical_source_url}` is executed
+    /// before any `moka` cache lookup on every request. Fails closed on non-200 responses
+    /// or transport errors.
+    pub authorize_url: Option<String>,
+
+    /// Per-request HTTP timeout for [`Self::authorize_url`] calls.
+    ///
+    /// Defaults to `5s`.
+    pub authorize_timeout: Duration,
+
+    /// Maps private media channel names (e.g. `"qa"`, `"prerelease"`) to redirect path
+    /// prefixes (e.g. `"/media-qa/img-cdn"`, `"/media-prerelease/img-cdn"`).
+    ///
+    /// Defaults to `{"qa": "/media-qa/img-cdn", "prerelease": "/media-prerelease/img-cdn"}`.
+    pub private_channel_redirects: HashMap<String, String>,
+
+    /// When `true`, forwards the caller's `Cookie` and `Authorization` headers to
+    /// [`Self::authorize_url`]. When `false` (default), calls the authorization endpoint
+    /// anonymously (matching `tutorials-ims`).
+    pub forward_auth_headers_to_authorize: bool,
 }
 
 impl Default for ImgCdnConfig {
@@ -126,6 +166,10 @@ impl Default for ImgCdnConfig {
             max_concurrent_processing: DEFAULT_MAX_CONCURRENT_PROCESSING,
             cache_control: DEFAULT_CACHE_CONTROL.to_string(),
             allow_private_ips: false,
+            authorize_url: None,
+            authorize_timeout: DEFAULT_AUTHORIZE_TIMEOUT,
+            private_channel_redirects: default_private_channel_redirects(),
+            forward_auth_headers_to_authorize: false,
         }
     }
 }

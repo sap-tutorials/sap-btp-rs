@@ -316,10 +316,10 @@ impl CapEdge {
         }
     }
 
-    fn match_blob_route<'a>(&self, path: &'a str) -> Option<(usize, &BlobRouteConfig, &'a str)> {
+    fn match_blob_route(&self, path: &str) -> Option<(usize, BlobRouteConfig, String)> {
         for (route_index, route) in &self.inner.routes_by_specificity {
             if let Some(key) = route.match_key(path) {
-                return Some((*route_index, route, key));
+                return Some((*route_index, route.clone(), key.to_string()));
             }
         }
         None
@@ -439,8 +439,12 @@ impl CapEdge {
             return self.inner.proxy.forward(req, peer_ip).await;
         }
 
-        // 2. Canonical lowercase 301 redirect.
-        if route.lowercase_canonical_redirect && raw_key.bytes().any(|b| b.is_ascii_uppercase()) {
+        // 2. Canonical lowercase 301 redirect (direct slug routes only; key_map routes
+        //    canonicalize the incoming path and resolve directly to the mapped HANA key).
+        if route.key_map.is_empty()
+            && route.lowercase_canonical_redirect
+            && raw_key.bytes().any(|b| b.is_ascii_uppercase())
+        {
             let mut location = format!(
                 "{}{}",
                 route.normalized_prefix(),
@@ -502,8 +506,12 @@ impl CapEdge {
                         return load_shed_response(self.inner.config.load_shed_retry_after_secs);
                     }
                     FetchFailure::NotFound => {
-                        // Fall through cleanly to CAP for styled 404 or slug-rename redirects.
-                        return self.inner.proxy.forward(req, peer_ip).await;
+                        if route.passthrough_on_miss {
+                            // Fall through cleanly to CAP for baked page-fallback snapshots,
+                            // styled 404s, or slug-rename redirects.
+                            return self.inner.proxy.forward(req, peer_ip).await;
+                        }
+                        return not_found_response();
                     }
                     FetchFailure::BypassToUpstream => {
                         // Visibility-guarded (e.g. ROLE_GATED): NEVER cached publicly; forward directly to CAP.
@@ -638,8 +646,6 @@ async fn handle_edge_request(State(edge): State<CapEdge>, req: Request) -> Respo
         && let Some(store) = edge.inner.blob_store.clone()
         && let Some((route_index, route, key)) = edge.match_blob_route(req.uri().path())
     {
-        let route = route.clone();
-        let key = key.to_string();
         return edge
             .serve_blob_route(req, peer_ip, store, route_index, route, key)
             .await;
@@ -882,6 +888,15 @@ fn canonical_redirect_response(location: &str) -> Response {
     }
     builder
         .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn not_found_response() -> Response {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from("Not Found"))
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
@@ -2072,5 +2087,237 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_inactive.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn key_map_route_serves_mapped_pages_and_passthrough_on_miss_controls_404_behavior() {
+        let upstream = MockServer::start().await;
+
+        // Unmapped route under /content/pages passes straight through to CAP.
+        Mock::given(method("GET"))
+            .and(path("/content/pages/browse/index.html"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("CAP unmapped page"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        // Mapped route with passthrough_on_miss = true forwards HANA miss to CAP fallback snapshot (200).
+        Mock::given(method("GET"))
+            .and(path("/content/pages/teched"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("CAP baked page-fallback"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        // Mapped route with passthrough_on_miss = true forwards HANA miss to CAP styled 404.
+        Mock::given(method("GET"))
+            .and(path("/content/pages/sitemap.xml"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("CAP styled 404"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        // Strict route with passthrough_on_miss = false MUST NOT hit CAP upstream on HANA miss.
+        Mock::given(method("GET"))
+            .and(path("/content/strict/missing-slug"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("should never be called"))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+
+        let store = Arc::new(InMemoryBlobStore::new());
+        store.insert(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "page-index",
+            StoredBlob {
+                bytes: gzip_payload(b"<html>index page</html>"),
+                content_hash: "h-index".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+        );
+        store.insert(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "page-browse",
+            StoredBlob {
+                bytes: gzip_payload(b"<html>browse page</html>"),
+                content_hash: "h-browse".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+        );
+
+        let mut pages_route =
+            BlobRouteConfig::new("/content/pages/", "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT");
+        pages_route.passthrough_on_miss = true;
+        pages_route.key_map.insert("/".into(), "page-index".into());
+        pages_route
+            .key_map
+            .insert("/browse/".into(), "page-browse".into());
+        pages_route
+            .key_map
+            .insert("/teched/".into(), "page-teched".into());
+        pages_route
+            .key_map
+            .insert("/sitemap.xml".into(), "page-sitemap.xml".into());
+
+        let mut strict_route =
+            BlobRouteConfig::new("/content/strict/", "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT");
+        strict_route.passthrough_on_miss = false;
+
+        let cfg = CapEdgeConfig {
+            blob_routes: vec![pages_route, strict_route],
+            cache_max_bytes: 1024 * 1024,
+            cache_ttl_secs: 300,
+            max_concurrent_db_reads: 8,
+            load_shed_retry_after_secs: 5,
+            rate_limits: Vec::new(),
+            coherence: CoherenceConfig::default(),
+        };
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_blob_store(cfg, store, proxy).unwrap();
+        let app = edge.router();
+
+        // 1. Bare /content/pages -> page-index served from HANA fast-path.
+        let r_index = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/pages")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_index.status(), StatusCode::OK);
+        assert_eq!(
+            r_index.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            "rust-edge-db"
+        );
+        assert_eq!(
+            r_index
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"<html>index page</html>"
+        );
+
+        // 2. Uppercase /content/pages/BROWSE -> page-browse directly (no bogus 301 redirect).
+        let r_browse = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/pages/BROWSE")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_browse.status(), StatusCode::OK);
+        assert_eq!(
+            r_browse.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            "rust-edge-db"
+        );
+        assert_eq!(
+            r_browse
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"<html>browse page</html>"
+        );
+
+        // 3. Unmapped /content/pages/browse/index.html passes straight through to CAP.
+        let r_unmapped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/pages/browse/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unmapped.status(), StatusCode::OK);
+        assert!(r_unmapped.headers().get(HEADER_CONTENT_SOURCE).is_none());
+        assert_eq!(
+            r_unmapped
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"CAP unmapped page"
+        );
+
+        // 4. HANA miss with passthrough_on_miss = true forwards to CAP (fallback 200 & styled 404).
+        let r_fallback = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/pages/teched")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_fallback.status(), StatusCode::OK);
+        assert_eq!(
+            r_fallback
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"CAP baked page-fallback"
+        );
+
+        let r_styled_404 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/pages/sitemap.xml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_styled_404.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            r_styled_404
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"CAP styled 404"
+        );
+
+        // 5. HANA miss with passthrough_on_miss = false returns 404 directly from Rust edge.
+        let r_strict_404 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/content/strict/missing-slug")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_strict_404.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            r_strict_404.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
     }
 }

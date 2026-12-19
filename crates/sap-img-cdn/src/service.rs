@@ -6,10 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use http::HeaderMap;
 use moka::future::Cache;
 use reqwest::Client;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
+use reqwest::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, RETRY_AFTER, USER_AGENT,
+};
 use sap_btp_env::ensure_rustls_ring_provider;
+use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use url::Url;
@@ -34,6 +38,34 @@ const RETRY_CAP_MS: u64 = 2000;
 /// Maximum `Retry-After` delta-seconds accepted from an upstream response (300s).
 const MAX_RETRY_AFTER_SECS: u64 = 300;
 
+/// Maximum JSON response body size accepted from the media authorization endpoint (64 KiB).
+const MAX_AUTHORIZE_BODY_BYTES: usize = 64 * 1024;
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Authorization decision returned by the pre-cache media access endpoint
+/// (`GET {authorize_url}?u=...`, matching `tutorials-ims` `/content/media-access`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaAccessDecision {
+    /// Whether access to the requested image URL is permitted.
+    pub allowed: bool,
+    /// Optional private channel name (e.g. `"qa"`, `"prerelease"`) to redirect to when denied.
+    #[serde(default)]
+    pub private_channel: Option<String>,
+    /// Optional fallback channel name to redirect to if upstream origin returns `404`.
+    #[serde(default)]
+    pub fallback_channel: Option<String>,
+    /// Whether fetched origin bytes may be persisted via store healing (`POST /content/image`).
+    #[serde(default = "default_true")]
+    pub may_persist: bool,
+    /// Whether processed image variants may be cached in `moka` and by downstream caches.
+    #[serde(default = "default_true")]
+    pub cacheable: bool,
+}
+
 /// Composite cache key for processed image variants.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -45,13 +77,15 @@ pub struct CacheKey {
     pub accepts_webp: bool,
 }
 
-/// Result returned by [`ImgCdnService::get_image`].
+/// Result returned by [`ImgCdnService::get_image`] and [`ImgCdnService::get_image_with_headers`].
 #[derive(Debug, Clone)]
 pub struct ImgCdnOutcome {
     /// Processed (or passed-through) image payload and metadata.
     pub image: Arc<ProcessedImage>,
     /// `true` if served from the in-memory `moka` cache without executing a fresh origin load.
     pub cache_hit: bool,
+    /// `true` if the response may be cached publicly (`false` emits `Cache-Control: private, no-store`).
+    pub cacheable: bool,
 }
 
 impl ImgCdnOutcome {
@@ -90,6 +124,12 @@ impl ImgCdnService {
         if let Some(store_base) = &config.store_origin_base_url {
             Url::parse(store_base.trim()).map_err(|e| {
                 ImgCdnError::Config(format!("invalid store_origin_base_url '{store_base}': {e}"))
+            })?;
+        }
+
+        if let Some(auth_url) = &config.authorize_url {
+            Url::parse(auth_url.trim()).map_err(|e| {
+                ImgCdnError::Config(format!("invalid authorize_url '{auth_url}': {e}"))
             })?;
         }
 
@@ -133,7 +173,7 @@ impl ImgCdnService {
         &self.inner.config
     }
 
-    /// Fetch, validate, process, and cache an image variant with single-flight coalescing.
+    /// Fetch, validate, authorize, process, and cache an image variant with single-flight coalescing.
     ///
     /// Concurrent requests for the same `(url, clamped_width, accepts_webp)` share a single
     /// upstream fetch and decode/resize/encode job via `moka::future::Cache::try_get_with`.
@@ -144,40 +184,179 @@ impl ImgCdnService {
         requested_width: u32,
         accepts_webp: bool,
     ) -> Result<ImgCdnOutcome> {
+        self.get_image_with_headers(raw_url, requested_width, accepts_webp, None)
+            .await
+    }
+
+    /// Fetch, validate, authorize (with optional caller auth header forwarding), process,
+    /// and cache an image variant.
+    ///
+    /// When [`ImgCdnConfig::authorize_url`] is configured:
+    /// 1. Validates `raw_url` against SSRF/`allowed_hosts` rules first (bad URLs fail immediately).
+    /// 2. Calls `GET {authorize_url}?u={encoded_url}` BEFORE any `moka` cache lookup on EVERY request.
+    /// 3. Fails closed on non-200 responses, transport errors, or invalid JSON.
+    /// 4. Honors `allowed`, `private_channel`, `fallback_channel`, `cacheable`, and `may_persist`.
+    pub async fn get_image_with_headers(
+        &self,
+        raw_url: &str,
+        requested_width: u32,
+        accepts_webp: bool,
+        request_headers: Option<&HeaderMap>,
+    ) -> Result<ImgCdnOutcome> {
         let validated_url = ssrf::validate_url(
             raw_url,
             &self.inner.config.allowed_hosts,
             self.inner.config.allow_private_ips,
         )?;
+
+        let (cacheable, may_persist, fallback_channel) =
+            if let Some(auth_url) = &self.inner.config.authorize_url {
+                let decision = self
+                    .authorize_media(auth_url, validated_url.as_str(), request_headers)
+                    .await?;
+                if !decision.allowed {
+                    if let Some((channel, prefix)) =
+                        self.resolve_private_channel(decision.private_channel.as_deref())
+                    {
+                        return Err(ImgCdnError::PrivateChannelRedirect { channel, prefix });
+                    }
+                    return Err(ImgCdnError::AuthorizeStatus(403));
+                }
+                (
+                    decision.cacheable,
+                    decision.may_persist,
+                    decision.fallback_channel,
+                )
+            } else {
+                (true, true, None)
+            };
+
         let width = requested_width.min(self.inner.config.max_width);
-        let key = CacheKey {
-            url: validated_url.to_string(),
-            width,
-            accepts_webp,
-        };
 
-        let ran_loader = Arc::new(AtomicBool::new(false));
-        let ran_loader_flag = Arc::clone(&ran_loader);
-        let service = self.clone();
-
-        let init = async move {
-            ran_loader_flag.store(true, Ordering::Relaxed);
-            service
-                .load_and_process(validated_url, width, accepts_webp)
+        let result = if !cacheable {
+            // Non-cacheable decision: bypass Moka cache and single-flight completely.
+            self.load_and_process(validated_url, width, accepts_webp, may_persist)
                 .await
-                .map(Arc::new)
-        };
+                .map(|image| ImgCdnOutcome {
+                    image: Arc::new(image),
+                    cache_hit: false,
+                    cacheable: false,
+                })
+        } else {
+            let key = CacheKey {
+                url: validated_url.to_string(),
+                width,
+                accepts_webp,
+            };
 
-        let image =
-            self.inner.cache.try_get_with(key, init).await.map_err(
-                |arc_err| match Arc::try_unwrap(arc_err) {
+            let ran_loader = Arc::new(AtomicBool::new(false));
+            let ran_loader_flag = Arc::clone(&ran_loader);
+            let service = self.clone();
+
+            let init = async move {
+                ran_loader_flag.store(true, Ordering::Relaxed);
+                service
+                    .load_and_process(validated_url, width, accepts_webp, may_persist)
+                    .await
+                    .map(Arc::new)
+            };
+
+            self.inner
+                .cache
+                .try_get_with(key, init)
+                .await
+                .map_err(|arc_err| match Arc::try_unwrap(arc_err) {
                     Ok(err) => err,
                     Err(shared) => clone_shared_error(&shared),
-                },
-            )?;
+                })
+                .map(|image| {
+                    let cache_hit = !ran_loader.load(Ordering::Relaxed);
+                    ImgCdnOutcome {
+                        image,
+                        cache_hit,
+                        cacheable: true,
+                    }
+                })
+        };
 
-        let cache_hit = !ran_loader.load(Ordering::Relaxed);
-        Ok(ImgCdnOutcome { image, cache_hit })
+        match result {
+            Err(ImgCdnError::UpstreamStatus(404)) => {
+                if let Some((channel, prefix)) =
+                    self.resolve_private_channel(fallback_channel.as_deref())
+                {
+                    return Err(ImgCdnError::PrivateChannelRedirect { channel, prefix });
+                }
+                Err(ImgCdnError::UpstreamStatus(404))
+            }
+            other => other,
+        }
+    }
+
+    fn resolve_private_channel(&self, channel: Option<&str>) -> Option<(String, String)> {
+        let ch = channel?.trim();
+        if ch.is_empty() {
+            return None;
+        }
+        let redirects = &self.inner.config.private_channel_redirects;
+        let prefix = redirects
+            .get(ch)
+            .or_else(|| redirects.get(&ch.to_ascii_lowercase()))?;
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some((ch.to_string(), trimmed.to_string()))
+    }
+
+    async fn authorize_media(
+        &self,
+        authorize_url: &str,
+        canonical_url: &str,
+        request_headers: Option<&HeaderMap>,
+    ) -> Result<MediaAccessDecision> {
+        let url = build_authorize_url(authorize_url, canonical_url)?;
+        let mut req = self
+            .inner
+            .http
+            .get(url)
+            .timeout(self.inner.config.authorize_timeout)
+            .header(CACHE_CONTROL, "no-store");
+
+        if self.inner.config.forward_auth_headers_to_authorize
+            && let Some(hdrs) = request_headers
+        {
+            if let Some(auth_val) = hdrs.get(AUTHORIZATION)
+                && let Ok(auth_str) = auth_val.to_str()
+            {
+                req = req.header(AUTHORIZATION, auth_str);
+            }
+            let cookies: Vec<&str> = hdrs
+                .get_all(COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !cookies.is_empty() {
+                req = req.header(COOKIE, cookies.join("; "));
+            }
+        }
+
+        let response = req
+            .send()
+            .await
+            .map_err(|e| ImgCdnError::AuthorizeFailed(format!("HTTP error: {e}")))?;
+
+        let status = response.status();
+        if status != reqwest::StatusCode::OK {
+            return Err(ImgCdnError::AuthorizeStatus(status.as_u16()));
+        }
+
+        let body = read_bounded_body(response, MAX_AUTHORIZE_BODY_BYTES)
+            .await
+            .map_err(|e| ImgCdnError::AuthorizeFailed(format!("failed reading body: {e}")))?;
+
+        serde_json::from_slice::<MediaAccessDecision>(&body)
+            .map_err(|e| ImgCdnError::AuthorizeFailed(format!("invalid decision JSON: {e}")))
     }
 
     async fn load_and_process(
@@ -185,8 +364,11 @@ impl ImgCdnService {
         validated_url: Url,
         width: u32,
         accepts_webp: bool,
+        may_persist: bool,
     ) -> Result<ProcessedImage> {
-        let (raw_bytes, content_type, source) = self.load_original_bytes(&validated_url).await?;
+        let (raw_bytes, content_type, source) = self
+            .load_original_bytes(&validated_url, may_persist)
+            .await?;
 
         // Reject unsafe MIME types immediately before consuming a CPU semaphore permit.
         if !is_safe_image_mime(&content_type) {
@@ -220,7 +402,11 @@ impl ImgCdnService {
 
     /// Fetch raw original image bytes: store-first (if configured) with fail-open fallback
     /// to the SSRF-validated upstream origin.
-    async fn load_original_bytes(&self, target_url: &Url) -> Result<(Bytes, String, OriginSource)> {
+    async fn load_original_bytes(
+        &self,
+        target_url: &Url,
+        may_persist: bool,
+    ) -> Result<(Bytes, String, OriginSource)> {
         if let Some(store_base) = &self.inner.config.store_origin_base_url {
             match self.fetch_from_store(store_base, target_url.as_str()).await {
                 Ok(Some((bytes, content_type))) => {
@@ -238,7 +424,8 @@ impl ImgCdnService {
 
         let (bytes, content_type) = self.fetch_from_upstream(target_url).await?;
 
-        if self.inner.config.heal_enabled
+        if may_persist
+            && self.inner.config.heal_enabled
             && self.inner.config.store_origin_base_url.is_some()
             && is_safe_image_mime(&content_type)
         {
@@ -422,6 +609,13 @@ fn build_store_url(base_url: &str, path_suffix: &str, target_u: &str) -> Result<
     Ok(url)
 }
 
+fn build_authorize_url(authorize_url: &str, target_u: &str) -> Result<Url> {
+    let mut url = Url::parse(authorize_url.trim())
+        .map_err(|e| ImgCdnError::Config(format!("invalid authorize_url: {e}")))?;
+    url.query_pairs_mut().append_pair("u", target_u);
+    Ok(url)
+}
+
 fn extract_content_type(response: &reqwest::Response) -> String {
     response
         .headers()
@@ -505,6 +699,14 @@ fn clone_shared_error(err: &ImgCdnError) -> ImgCdnError {
             height: *height,
             max_pixels: *max_pixels,
         },
+        ImgCdnError::AuthorizeStatus(c) => ImgCdnError::AuthorizeStatus(*c),
+        ImgCdnError::AuthorizeFailed(m) => ImgCdnError::AuthorizeFailed(m.clone()),
+        ImgCdnError::PrivateChannelRedirect { channel, prefix } => {
+            ImgCdnError::PrivateChannelRedirect {
+                channel: channel.clone(),
+                prefix: prefix.clone(),
+            }
+        }
         ImgCdnError::UpstreamStatus(c) => ImgCdnError::UpstreamStatus(*c),
         ImgCdnError::Http(e) => ImgCdnError::Internal(format!("upstream HTTP error: {e}")),
         ImgCdnError::ImageProcessing(m) => ImgCdnError::ImageProcessing(m.clone()),

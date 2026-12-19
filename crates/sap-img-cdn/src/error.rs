@@ -44,6 +44,23 @@ pub enum ImgCdnError {
         max_pixels: u64,
     },
 
+    /// Pre-cache media authorization endpoint returned a non-200 HTTP status or denied access.
+    #[error("media authorization returned HTTP {0}")]
+    AuthorizeStatus(u16),
+
+    /// Pre-cache media authorization call failed (transport, timeout, or invalid JSON).
+    #[error("media authorization failed: {0}")]
+    AuthorizeFailed(String),
+
+    /// Access requires redirecting to a configured private media channel prefix.
+    #[error("image requires redirect to private channel '{channel}' ({prefix})")]
+    PrivateChannelRedirect {
+        /// Private channel name (e.g. `"qa"`, `"prerelease"`).
+        channel: String,
+        /// Configured redirect path prefix (e.g. `"/media-qa/img-cdn"`).
+        prefix: String,
+    },
+
     /// Upstream returned a non-2xx HTTP status.
     #[error("upstream returned HTTP {0}")]
     UpstreamStatus(u16),
@@ -72,6 +89,14 @@ impl ImgCdnError {
             Self::BodyTooLarge { .. } | Self::PixelLimitExceeded { .. } => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
+            Self::AuthorizeStatus(code) => match *code {
+                401 => StatusCode::UNAUTHORIZED,
+                403 => StatusCode::FORBIDDEN,
+                404 => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_GATEWAY,
+            },
+            Self::AuthorizeFailed(_) => StatusCode::BAD_GATEWAY,
+            Self::PrivateChannelRedirect { .. } => StatusCode::FOUND,
             Self::UpstreamStatus(code) => match *code {
                 401 => StatusCode::UNAUTHORIZED,
                 403 => StatusCode::FORBIDDEN,
@@ -93,6 +118,11 @@ impl ImgCdnError {
             Self::SsrfBlocked(_) | Self::RedirectBlocked(_) => "Forbidden image source",
             Self::UnsupportedMediaType(_) => "Unsupported image type",
             Self::BodyTooLarge { .. } | Self::PixelLimitExceeded { .. } => "Image too large",
+            Self::AuthorizeStatus(401) => "Authentication required",
+            Self::AuthorizeStatus(403) => "Forbidden image source",
+            Self::AuthorizeStatus(404) => "Image not found",
+            Self::AuthorizeStatus(_) | Self::AuthorizeFailed(_) => "Image unavailable",
+            Self::PrivateChannelRedirect { .. } => "Redirecting to private media channel",
             Self::UpstreamStatus(401) => "Authentication required",
             Self::UpstreamStatus(403) => "Forbidden image source",
             Self::UpstreamStatus(404) => "Image not found",

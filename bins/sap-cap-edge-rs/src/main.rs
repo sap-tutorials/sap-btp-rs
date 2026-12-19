@@ -236,7 +236,12 @@ async fn main() -> ExitCode {
         match btp_env.redis() {
             Ok(creds) => match RedisRateLimitBackend::from_btp_credentials(&creds).await {
                 Ok(backend) => {
-                    info!("Redis distributed rate-limit backend connected");
+                    let mode = if backend.is_cluster() {
+                        "cluster"
+                    } else {
+                        "standalone"
+                    };
+                    info!(mode, "Redis distributed rate-limit backend connected");
                     Some(Arc::new(backend))
                 }
                 Err(err) => {

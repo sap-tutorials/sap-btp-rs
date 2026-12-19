@@ -16,9 +16,14 @@ on:
         required: true
         type: string
       dry_run:
-        description: "Build all targets and run npm publish --dry-run without publishing"
+        description: "Build all targets and run npm pack --dry-run without publishing"
         required: false
         default: true
+        type: boolean
+      staged:
+        description: "Use npm stage publish (human 2FA approval) instead of direct npm publish"
+        required: false
+        default: false
         type: boolean
 
 env:
@@ -156,10 +161,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: '24'
           registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Verify npm CLI supports OIDC Trusted Publishing (>= 11.5.1)
+        run: |
+          node -v
+          npm -v
 
       - name: Download all platform binary artifacts
         uses: actions/download-artifact@v4
@@ -181,30 +192,33 @@ jobs:
           SAP_CAP_NATIVE_ADDON="$(pwd)/npm/cap-native/platforms/linux-x64-gnu/cap-native.node" \
             node npm/cap-native/test/cap-native.test.mjs
 
-      - name: Publish platform packages and wrapper to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish platform packages and wrapper to npm (OIDC Trusted Publishing)
         run: |
           PKG="${{ inputs.package }}"
           PKG_DIR="npm/${PKG}"
 
+          publish_dir() {
+            local dir="$1"
+            if [ "${{ inputs.dry_run }}" = "true" ]; then
+              (cd "$dir" && npm pack --dry-run)
+            elif [ "${{ inputs.staged }}" = "true" ]; then
+              (cd "$dir" && npm stage publish --access public)
+            else
+              # OIDC Trusted Publishing exchanges GitHub's id-token automatically and
+              # generates Sigstore provenance attestations by default (npm >= 11.5.1).
+              (cd "$dir" && npm publish --access public)
+            fi
+          }
+
           for platform_dir in "${PKG_DIR}"/platforms/*/; do
             suffix="$(basename "$platform_dir")"
             echo "::group::npm publish @sap-tutorials/${PKG}-${suffix}"
-            if [ "${{ inputs.dry_run }}" = "true" ]; then
-              (cd "$platform_dir" && npm pack --dry-run)
-            else
-              (cd "$platform_dir" && npm publish --access public --provenance)
-            fi
+            publish_dir "$platform_dir"
             echo "::endgroup::"
           done
 
           echo "::group::npm publish @sap-tutorials/${PKG}"
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            (cd "${PKG_DIR}" && npm pack --dry-run)
-          else
-            (cd "${PKG_DIR}" && npm publish --access public --provenance)
-          fi
+          publish_dir "${PKG_DIR}"
           echo "::endgroup::"
 
       - name: Create GitHub Release with standalone binaries

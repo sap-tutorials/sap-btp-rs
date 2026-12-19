@@ -144,3 +144,72 @@ export function validateReadonlySparql(
   sparql: string,
   options?: SparqlValidationOptions
 ): SparqlValidationResult;
+
+export interface CoCompletionRecord {
+  userId: string;
+  slug: string;
+}
+
+export interface CoCompletionRow {
+  sourceSlug: string;
+  targetSlug: string;
+  score: number;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+}
+
+export interface PageRankOptions {
+  damping?: number;
+  maxIterations?: number;
+  tolerance?: number;
+}
+
+export interface VertexRank {
+  vertexKey: string;
+  score: number;
+}
+
+export interface PageRankResult {
+  scores: VertexRank[];
+  iterations: number;
+  converged: boolean;
+}
+
+export interface WccAssignment {
+  vertexKey: string;
+  componentId: string;
+  componentSize: number;
+}
+
+export interface WccResult {
+  components: WccAssignment[];
+  componentCount: number;
+}
+
+export interface StepTextRecord {
+  stepNumber: number;
+  text: string;
+  charCount: number;
+}
+
+/** Off-heap symmetric co-completion pair aggregator with per-source top-N cap. */
+export function aggregateCoCompletions(
+  records: CoCompletionRecord[],
+  topN?: number
+): CoCompletionRow[];
+
+/** Off-heap undirected fixed-point PageRank with mean dangling-node redistribution. */
+export function computePagerank(
+  vertices: string[],
+  edges: GraphEdge[],
+  options?: PageRankOptions
+): PageRankResult;
+
+/** Off-heap weakly connected components (iterative path-compression union-find). */
+export function computeWcc(vertices: string[], edges: GraphEdge[]): WccResult;
+
+/** Pure-Rust gzip + root-level `[data-step]` HTML step text extractor (Cheerio replacement). */
+export function extractStepText(gzBuffer: Buffer, maxChunkChars?: number): StepTextRecord[];

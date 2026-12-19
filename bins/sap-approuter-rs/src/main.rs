@@ -577,14 +577,22 @@ async fn main() -> ExitCode {
 
         match ImgCdnService::new(img_cfg) {
             Ok(svc) => {
-                let mount_path = if cli.img_cdn_path.starts_with('/') {
+                let mount_raw = if cli.img_cdn_path.starts_with('/') {
                     cli.img_cdn_path.clone()
                 } else {
                     format!("/{}", cli.img_cdn_path)
                 };
-                info!(mount = %mount_path, "mounted native Rust /img-cdn service");
+                let mount_base = mount_raw.trim_end_matches('/');
+                let mount_base = if mount_base.is_empty() {
+                    "/img-cdn"
+                } else {
+                    mount_base
+                };
+                let mount_slash = format!("{mount_base}/");
+                info!(mount = %mount_base, mount_slash = %mount_slash, "mounted native Rust /img-cdn service");
                 let sub = axum::Router::new()
-                    .route(&mount_path, get(img_cdn_handler))
+                    .route(mount_base, get(img_cdn_handler))
+                    .route(&mount_slash, get(img_cdn_handler))
                     .with_state(svc);
                 xs_router = xs_router.merge_router(sub);
             }

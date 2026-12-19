@@ -107,10 +107,11 @@ pub async fn img_cdn_handler(
     }
 }
 
-/// Build a ready-to-mount Axum [`Router`] serving `GET /img-cdn`.
+/// Build a ready-to-mount Axum [`Router`] serving `GET /img-cdn` and `GET /img-cdn/`.
 pub fn img_cdn_router(service: ImgCdnService) -> Router {
     Router::new()
         .route("/img-cdn", get(img_cdn_handler))
+        .route("/img-cdn/", get(img_cdn_handler))
         .with_state(service)
 }
 
@@ -1135,5 +1136,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_fwd.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn e2e_serves_trailing_slash_img_cdn_route() {
+        let origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sample.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(make_png_bytes(64, 48)),
+            )
+            .mount(&origin)
+            .await;
+
+        let cfg = test_config_for(&origin, None);
+        let app = img_cdn_router(ImgCdnService::new(cfg).unwrap());
+        let src = format!("{}/sample.png", origin.uri());
+        let encoded = url::form_urlencoded::byte_serialize(src.as_bytes()).collect::<String>();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/img-cdn/?u={encoded}&w=32"))
+                    .header(ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/webp");
     }
 }

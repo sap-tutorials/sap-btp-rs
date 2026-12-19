@@ -9,6 +9,7 @@
 //!   and CSRF-protected mutations to the supervised Node `@sap/approuter` child.
 //! - Honors `APPROUTER_RS_BYPASS=true` as an instant zero-redeploy kill-switch.
 
+use std::collections::HashMap;
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -123,6 +124,14 @@ struct ImgCdnTomlConfig {
     pub cache_max_bytes: Option<u64>,
     pub store_destination: Option<String>,
     pub heal_enabled: Option<bool>,
+    /// MTA destination name (e.g. `"srv-api"`) for pre-cache media authorization.
+    pub authorize_destination: Option<String>,
+    /// Path (or full URL) appended to `authorize_destination` (default: `"/content/media-access"`).
+    pub authorize_path: Option<String>,
+    /// Optional private channel redirect map overriding default `qa` / `prerelease` prefixes.
+    pub private_channel_redirects: Option<HashMap<String, String>>,
+    /// Forward caller `Cookie` and `Authorization` headers to the authorization endpoint.
+    pub forward_auth_headers_to_authorize: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -246,6 +255,70 @@ fn resolve_dynamic_redirect_config(
     }
 
     Some(dyn_cfg)
+}
+
+fn resolve_img_cdn_config(
+    toml_img: Option<&ImgCdnTomlConfig>,
+    lookup_destination: impl Fn(&str) -> Option<String>,
+) -> ImgCdnConfig {
+    let mut img_cfg = ImgCdnConfig::default();
+    if let Some(toml_img) = toml_img {
+        if let Some(hosts) = &toml_img.allowed_hosts {
+            img_cfg.allowed_hosts = hosts.clone();
+        }
+        if let Some(w) = toml_img.max_width {
+            img_cfg.max_width = w;
+        }
+        if let Some(cap) = toml_img.cache_max_bytes {
+            img_cfg.cache_max_bytes = cap;
+        }
+        if let Some(heal) = toml_img.heal_enabled {
+            img_cfg.heal_enabled = heal;
+        }
+        if let Some(redirects) = &toml_img.private_channel_redirects
+            && !redirects.is_empty()
+        {
+            img_cfg.private_channel_redirects = redirects.clone();
+        }
+        if let Some(forward) = toml_img.forward_auth_headers_to_authorize {
+            img_cfg.forward_auth_headers_to_authorize = forward;
+        }
+
+        let dest_name = toml_img
+            .store_destination
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("srv-api");
+        if let Some(url) = lookup_destination(dest_name) {
+            img_cfg.store_origin_base_url = Some(url);
+        }
+
+        if let Some(auth_dest) = toml_img
+            .authorize_destination
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(dest_url) = lookup_destination(auth_dest) {
+                let auth_path = toml_img
+                    .authorize_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/content/media-access");
+                img_cfg.authorize_url = Some(join_base_and_path(&dest_url, auth_path));
+            } else {
+                warn!(
+                    destination = %auth_dest,
+                    "img_cdn.authorize_destination not found in BTP destinations; pre-cache media authorization disabled"
+                );
+            }
+        }
+    } else if let Some(url) = lookup_destination("srv-api") {
+        img_cfg.store_origin_base_url = Some(url);
+    }
+    img_cfg
 }
 
 fn is_truthy_env(name: &str) -> bool {
@@ -498,29 +571,9 @@ async fn main() -> ExitCode {
             .unwrap_or(true);
 
     if img_cdn_enabled {
-        let mut img_cfg = ImgCdnConfig::default();
-        if let Some(toml_img) = wrapper_cfg.img_cdn {
-            if let Some(hosts) = toml_img.allowed_hosts {
-                img_cfg.allowed_hosts = hosts;
-            }
-            if let Some(w) = toml_img.max_width {
-                img_cfg.max_width = w;
-            }
-            if let Some(cap) = toml_img.cache_max_bytes {
-                img_cfg.cache_max_bytes = cap;
-            }
-            if let Some(heal) = toml_img.heal_enabled {
-                img_cfg.heal_enabled = heal;
-            }
-            let dest_name = toml_img
-                .store_destination
-                .unwrap_or_else(|| "srv-api".to_string());
-            if let Some(dest) = btp_env.destination(&dest_name) {
-                img_cfg.store_origin_base_url = Some(dest.url.clone());
-            }
-        } else if let Some(dest) = btp_env.destination("srv-api") {
-            img_cfg.store_origin_base_url = Some(dest.url.clone());
-        }
+        let img_cfg = resolve_img_cdn_config(wrapper_cfg.img_cdn.as_ref(), |name| {
+            btp_env.destination(name).map(|d| d.url.clone())
+        });
 
         match ImgCdnService::new(img_cfg) {
             Ok(svc) => {
@@ -782,5 +835,80 @@ delegate_prefixes = ["/.well-known/mcp*", "/.well-known/security.txt", "/sitemap
                 "/search"
             ]
         );
+    }
+
+    #[test]
+    fn loads_and_resolves_img_cdn_authorize_toml_config() {
+        let cfg: WrapperTomlConfig = toml::from_str(
+            r#"
+[img_cdn]
+enabled = true
+store_destination = "srv-api"
+authorize_destination = "srv-api"
+forward_auth_headers_to_authorize = true
+
+[img_cdn.private_channel_redirects]
+qa = "/custom-qa/img-cdn"
+prerelease = "/custom-pre/img-cdn"
+"#,
+        )
+        .unwrap();
+
+        let img_toml = cfg.img_cdn.as_ref().expect("[img_cdn] should parse");
+        let resolved = resolve_img_cdn_config(Some(img_toml), |name| {
+            (name == "srv-api").then(|| "https://srv-api.cfapps.eu10.hana.ondemand.com/".into())
+        });
+        assert_eq!(
+            resolved.store_origin_base_url.as_deref(),
+            Some("https://srv-api.cfapps.eu10.hana.ondemand.com/")
+        );
+        assert_eq!(
+            resolved.authorize_url.as_deref(),
+            Some("https://srv-api.cfapps.eu10.hana.ondemand.com/content/media-access")
+        );
+        assert!(resolved.forward_auth_headers_to_authorize);
+        assert_eq!(
+            resolved
+                .private_channel_redirects
+                .get("qa")
+                .map(String::as_str),
+            Some("/custom-qa/img-cdn")
+        );
+        assert_eq!(
+            resolved
+                .private_channel_redirects
+                .get("prerelease")
+                .map(String::as_str),
+            Some("/custom-pre/img-cdn")
+        );
+
+        // Custom authorize_path overrides default
+        let custom_cfg: WrapperTomlConfig = toml::from_str(
+            r#"
+[img_cdn]
+authorize_destination = "auth-svc"
+authorize_path = "/v2/media-access"
+"#,
+        )
+        .unwrap();
+        let custom_resolved = resolve_img_cdn_config(custom_cfg.img_cdn.as_ref(), |name| {
+            (name == "auth-svc").then(|| "https://auth.internal".into())
+        });
+        assert_eq!(
+            custom_resolved.authorize_url.as_deref(),
+            Some("https://auth.internal/v2/media-access")
+        );
+        assert!(!custom_resolved.forward_auth_headers_to_authorize);
+        assert_eq!(
+            custom_resolved
+                .private_channel_redirects
+                .get("qa")
+                .map(String::as_str),
+            Some("/media-qa/img-cdn")
+        );
+
+        // Missing destination leaves authorize_url as None
+        let missing = resolve_img_cdn_config(custom_cfg.img_cdn.as_ref(), |_| None);
+        assert!(missing.authorize_url.is_none());
     }
 }

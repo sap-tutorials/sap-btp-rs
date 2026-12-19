@@ -80,7 +80,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 deadpool = { version = "0.12", features = ["managed", "rt_tokio_1"] }
 moka = { version = "0.12", features = ["future"] }
 governor = "0.10"
-redis = { version = "1.8", default-features = false, features = ["aio", "tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager"] }
+redis = { version = "1.8", default-features = false, features = ["aio", "tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager", "cluster-async", "script"] }
 flate2 = "1.1"
 
 # Image processing (Phase 2a /img-cdn)

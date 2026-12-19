@@ -480,6 +480,9 @@ pub struct RedisCredentials {
     pub uri: Option<SecretString>,
     #[serde(default, deserialize_with = "deserialize_bool_flexible")]
     pub tls: bool,
+    /// Whether the bound BTP Redis instance runs in Redis Cluster Mode (`cluster_mode: true`).
+    #[serde(default, deserialize_with = "deserialize_bool_flexible")]
+    pub cluster_mode: bool,
 }
 
 /// SAP BTP Cloud Logging (`cloud-logging`) binding credentials.
@@ -577,5 +580,38 @@ fn value_to_bool(v: &Value, default: bool) -> bool {
         },
         Value::Number(n) => n.as_i64().map(|x| x != 0).unwrap_or(default),
         _ => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_redis_credentials_cluster_mode_variants() {
+        let bool_true: RedisCredentials = serde_json::from_str(
+            r#"{"hostname":"redis.internal","port":6380,"tls":true,"cluster_mode":true}"#,
+        )
+        .unwrap();
+        assert!(bool_true.cluster_mode);
+        assert!(bool_true.tls);
+        assert_eq!(bool_true.port, 6380);
+
+        let str_true: RedisCredentials = serde_json::from_str(
+            r#"{"hostname":"redis.internal","port":"6380","tls":"true","cluster_mode":"true"}"#,
+        )
+        .unwrap();
+        assert!(str_true.cluster_mode);
+        assert!(str_true.tls);
+
+        let str_false: RedisCredentials = serde_json::from_str(
+            r#"{"hostname":"redis.internal","port":6379,"cluster_mode":"false"}"#,
+        )
+        .unwrap();
+        assert!(!str_false.cluster_mode);
+
+        let absent: RedisCredentials =
+            serde_json::from_str(r#"{"hostname":"redis.internal","port":6379}"#).unwrap();
+        assert!(!absent.cluster_mode);
     }
 }

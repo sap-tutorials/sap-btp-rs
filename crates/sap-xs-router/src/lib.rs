@@ -194,6 +194,14 @@ impl XsRouter {
         self
     }
 
+    /// Register path prefixes that must bypass Rust redirects/static/destination fast-paths
+    /// and fail closed directly to the supervised Node `@sap/approuter` process.
+    #[must_use]
+    pub fn with_delegate_prefixes(mut self, prefixes: impl IntoIterator<Item = String>) -> Self {
+        self.matcher = self.matcher.with_delegate_prefixes(prefixes);
+        self
+    }
+
     /// Override the upstream HTTP reverse-proxy timeout (defaults to [`DEFAULT_PROXY_TIMEOUT`]).
     #[must_use]
     pub fn with_proxy_timeout(mut self, timeout: Duration) -> Self {
@@ -303,8 +311,12 @@ async fn handle_xs_request(
         return resp;
     }
 
-    // 2. ReDoS-safe redirect engine (GET & HEAD only, matching approuter server.js)
-    if method == Method::GET || method == Method::HEAD {
+    // 2. ReDoS-safe redirect engine (GET & HEAD only, matching approuter server.js).
+    // Skip redirect evaluation for explicitly delegated custom-middleware prefixes so
+    // Node `insertMiddleware.first` handlers always observe those paths first.
+    if (method == Method::GET || method == Method::HEAD)
+        && !state.matcher.is_delegated_prefix(&path_and_query)
+    {
         let redirect_hit = if let Some(dynamic) = &state.dynamic_redirects {
             dynamic.resolve(&path_and_query)
         } else if let Some(redirects) = &state.redirects {
@@ -885,5 +897,76 @@ mod tests {
         // Flush hits -> verifies exact `{ "hits": [{ "id": "b1", "count": 1 }, { "id": "rule-abap", "count": 2 }] }`
         let flushed = dyn_redirects.flush_hits_once().await.unwrap();
         assert_eq!(flushed, 2);
+    }
+
+    #[tokio::test]
+    async fn delegate_prefixes_bypass_rust_redirects_and_static_files_to_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let static_dir = tmp.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(static_dir.join("search"), "static-search-file").unwrap();
+        std::fs::write(static_dir.join("404.html"), "<h1>404</h1>").unwrap();
+
+        let node_fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/explore/?q=cap"))
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/mcp.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"mcp":"ok"}"#))
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+
+        let redirects = Arc::new(
+            RedirectEngine::new(
+                vec![RedirectRule {
+                    id: "r-search".into(),
+                    from_path: "/search".into(),
+                    to_path: "/wrong-rust-redirect/".into(),
+                    status_code: 301,
+                    is_regex: false,
+                }],
+                vec![],
+                StaticDirIndex::default(),
+            )
+            .unwrap(),
+        );
+
+        let config = XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap();
+        let app = XsRouter::new(config, tmp.path())
+            .unwrap()
+            .with_redirects(redirects)
+            .with_node_backend(NodeBackend::Tcp(*node_fallback.address()))
+            .with_delegate_prefixes(vec!["/search".into(), "/.well-known/mcp*".into()])
+            .into_axum_router()
+            .unwrap();
+
+        // /search skips Rust redirect engine & static file and delegates straight to Node middleware
+        let r_search = app
+            .clone()
+            .oneshot(Request::get("/search?q=cap").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_search.status(), StatusCode::FOUND);
+        assert_eq!(r_search.headers().get(LOCATION).unwrap(), "/explore/?q=cap");
+
+        // /.well-known/mcp.json delegates straight to Node
+        let r_mcp = app
+            .oneshot(
+                Request::get("/.well-known/mcp.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mcp.status(), StatusCode::OK);
+        assert_eq!(
+            &r_mcp.into_body().collect().await.unwrap().to_bytes()[..],
+            br#"{"mcp":"ok"}"#
+        );
     }
 }

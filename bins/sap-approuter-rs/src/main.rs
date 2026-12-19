@@ -95,6 +95,10 @@ struct Cli {
 struct WrapperTomlConfig {
     /// Additional allowed redirect origins (relative paths are always allowed).
     pub allowed_redirect_origins: Vec<String>,
+    /// Path prefixes that must always fail closed to the supervised Node `@sap/approuter`
+    /// process (e.g. custom `insertMiddleware.first` endpoints such as `"/.well-known/mcp*"`,
+    /// `"/.well-known/security.txt"`, `"/sitemap_index.xml"`, `"/search"`).
+    pub delegate_prefixes: Vec<String>,
     /// Declarative route-scoped CSP `script-src` splices (`prefix` -> `token`).
     pub csp_splices: Vec<CspSpliceConfig>,
     /// Optional `/img-cdn` tuning.
@@ -467,6 +471,15 @@ async fn main() -> ExitCode {
         xs_router = xs_router.with_node_backend(backend);
     }
 
+    if !wrapper_cfg.delegate_prefixes.is_empty() {
+        info!(
+            count = wrapper_cfg.delegate_prefixes.len(),
+            prefixes = ?wrapper_cfg.delegate_prefixes,
+            "configured fail-closed Node delegate prefixes"
+        );
+        xs_router = xs_router.with_delegate_prefixes(wrapper_cfg.delegate_prefixes);
+    }
+
     for splice in wrapper_cfg.csp_splices {
         xs_router = xs_router.with_header_rule(RouteHeaderRule::csp_splice(
             splice.path_prefix,
@@ -749,6 +762,25 @@ hits_path = "/homepage/recordRedirectHits"
         assert_eq!(
             explicit_resolved.hits_flush_interval,
             DEFAULT_HITS_FLUSH_INTERVAL
+        );
+    }
+
+    #[test]
+    fn parses_delegate_prefixes_in_wrapper_toml() {
+        let cfg: WrapperTomlConfig = toml::from_str(
+            r#"
+delegate_prefixes = ["/.well-known/mcp*", "/.well-known/security.txt", "/sitemap_index.xml", "/search"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.delegate_prefixes,
+            vec![
+                "/.well-known/mcp*",
+                "/.well-known/security.txt",
+                "/sitemap_index.xml",
+                "/search"
+            ]
         );
     }
 }

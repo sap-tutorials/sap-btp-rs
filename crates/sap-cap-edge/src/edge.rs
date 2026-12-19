@@ -425,12 +425,16 @@ impl CapEdge {
         route: BlobRouteConfig,
         raw_key: String,
     ) -> Response {
-        // 1. Passthrough prefixes (e.g. "group-", "mission-") bypass Rust and fall through to CAP SSR.
-        if route.is_passthrough(&raw_key) {
+        // 1. Passthrough prefixes/suffixes (e.g. "group-", "mission-", ".md", "/provenance", "/skill")
+        //    and explicit `Accept` media-type negotiation (e.g. `Accept: text/markdown`)
+        //    bypass Rust and fall through to CAP `cds-serve`.
+        if route.is_passthrough(&raw_key)
+            || accepts_media_type(req.headers(), &route.passthrough_accept_types)
+        {
             tracing::debug!(
                 path = %req.uri().path(),
                 key = %raw_key,
-                "passthrough prefix matched; forwarding to CAP upstream"
+                "passthrough rule matched; forwarding to CAP upstream"
             );
             return self.inner.proxy.forward(req, peer_ip).await;
         }
@@ -525,7 +529,7 @@ impl CapEdge {
         let etag = format!("\"{}\"", blob.content_hash);
         if !blob.content_hash.is_empty() && if_none_match_matches(req.headers(), &blob.content_hash)
         {
-            return not_modified_response(&etag, &route.cache_control, source_header);
+            return not_modified_response(&etag, &route, &raw_key, source_header);
         }
 
         let is_head = req.method() == Method::HEAD;
@@ -538,7 +542,8 @@ impl CapEdge {
                 blob.bytes,
                 &content_type,
                 &etag,
-                &route.cache_control,
+                &route,
+                &raw_key,
                 source_header,
                 true,
                 is_head,
@@ -555,7 +560,8 @@ impl CapEdge {
                         plain,
                         &content_type,
                         &etag,
-                        &route.cache_control,
+                        &route,
+                        &raw_key,
                         source_header,
                         false,
                         is_head,
@@ -585,7 +591,8 @@ impl CapEdge {
             blob.bytes,
             &content_type,
             &etag,
-            &route.cache_control,
+            &route,
+            &raw_key,
             source_header,
             false,
             is_head,
@@ -775,6 +782,51 @@ pub fn accepts_gzip(headers: &HeaderMap) -> bool {
     false
 }
 
+/// Parse `Accept` per RFC 9110 and return `true` when any explicit media type in `wanted`
+/// is accepted with `q > 0`. Wildcard ranges (`*/*`, `text/*`) do not match.
+#[must_use]
+pub fn accepts_media_type(headers: &HeaderMap, wanted: &[String]) -> bool {
+    if wanted.is_empty() {
+        return false;
+    }
+    for raw in headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+    {
+        for item in raw.split(',') {
+            let mut parts = item.split(';');
+            let Some(media_type) = parts.next().map(str::trim) else {
+                continue;
+            };
+            if media_type.is_empty() || media_type.contains('*') {
+                continue;
+            }
+            if !wanted
+                .iter()
+                .any(|w| w.trim().eq_ignore_ascii_case(media_type))
+            {
+                continue;
+            }
+            let mut q_value: f32 = 1.0;
+            for param in parts {
+                let param = param.trim();
+                if let Some(val) = param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                    && let Ok(parsed) = val.trim().parse::<f32>()
+                {
+                    q_value = parsed;
+                }
+            }
+            if q_value > 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Return `true` if `If-None-Match` matches `"<content_hash>"` (including weak `W/"..."` and lists).
 #[must_use]
 pub fn if_none_match_matches(headers: &HeaderMap, content_hash: &str) -> bool {
@@ -849,10 +901,39 @@ fn load_shed_response(retry_after_secs: u64) -> Response {
     resp
 }
 
-fn not_modified_response(etag: &str, cache_control: &str, source_header: &'static str) -> Response {
+fn vary_header_value(route: &BlobRouteConfig) -> &'static str {
+    if route.passthrough_accept_types.is_empty() {
+        "Accept-Encoding"
+    } else {
+        "Accept-Encoding, Accept"
+    }
+}
+
+fn apply_route_response_headers(
+    headers: &mut HeaderMap,
+    route: &BlobRouteConfig,
+    canonical_key: &str,
+) {
+    for (name, template) in &route.response_headers {
+        let rendered = template.replace("{key}", canonical_key);
+        if let (Ok(header_name), Ok(header_val)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&rendered),
+        ) {
+            headers.append(header_name, header_val);
+        }
+    }
+}
+
+fn not_modified_response(
+    etag: &str,
+    route: &BlobRouteConfig,
+    canonical_key: &str,
+    source_header: &'static str,
+) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::NOT_MODIFIED)
-        .header(header::VARY, "Accept-Encoding")
+        .header(header::VARY, vary_header_value(route))
         .header(
             HeaderName::from_static(HEADER_CONTENT_SOURCE),
             source_header,
@@ -861,20 +942,24 @@ fn not_modified_response(etag: &str, cache_control: &str, source_header: &'stati
     if let Ok(val) = HeaderValue::from_str(etag) {
         builder = builder.header(header::ETAG, val);
     }
-    if let Ok(val) = HeaderValue::from_str(cache_control) {
+    if let Ok(val) = HeaderValue::from_str(&route.cache_control) {
         builder = builder.header(header::CACHE_CONTROL, val);
     }
 
-    builder
+    let mut resp = builder
         .body(Body::empty())
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    apply_route_response_headers(resp.headers_mut(), route, canonical_key);
+    resp
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_blob_response(
     bytes: Bytes,
     content_type: &str,
     etag: &str,
-    cache_control: &str,
+    route: &BlobRouteConfig,
+    canonical_key: &str,
     source_header: &'static str,
     is_gzip_encoded: bool,
     is_head: bool,
@@ -882,7 +967,7 @@ fn build_blob_response(
     let content_len = bytes.len();
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(header::VARY, "Accept-Encoding")
+        .header(header::VARY, vary_header_value(route))
         .header(
             HeaderName::from_static(HEADER_CONTENT_SOURCE),
             source_header,
@@ -894,7 +979,7 @@ fn build_blob_response(
     if let Ok(val) = HeaderValue::from_str(etag) {
         builder = builder.header(header::ETAG, val);
     }
-    if let Ok(val) = HeaderValue::from_str(cache_control) {
+    if let Ok(val) = HeaderValue::from_str(&route.cache_control) {
         builder = builder.header(header::CACHE_CONTROL, val);
     }
     if let Ok(val) = HeaderValue::from_str(&content_len.to_string()) {
@@ -910,9 +995,11 @@ fn build_blob_response(
         Body::from(bytes)
     };
 
-    builder
+    let mut resp = builder
         .body(body)
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    apply_route_response_headers(resp.headers_mut(), route, canonical_key);
+    resp
 }
 
 #[cfg(test)]
@@ -1789,5 +1876,201 @@ mod tests {
             r3.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
             "rust-edge-db"
         );
+    }
+
+    #[tokio::test]
+    async fn passthrough_suffixes_accept_negotiation_inactive_status_and_templated_headers() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/content/tutorials/cap-intro.md"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/markdown")
+                    .set_body_string("# CAP Intro Markdown"),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/content/tutorials/cap-intro/provenance"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"signed":true}"#))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/content/tutorials/cap-intro/skill"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("skill-bundle"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/content/tutorials/cap-intro"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/markdown")
+                    .set_body_string("# Negotiated Markdown"),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/content/tutorials/retired-tutorial"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("inactive 404"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        let store = Arc::new(InMemoryBlobStore::new());
+        store.insert_with_metadata(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "cap-intro",
+            StoredBlob {
+                bytes: gzip_payload(b"<html>cap-intro</html>"),
+                content_hash: "h-cap".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+            Some("PUBLIC".into()),
+            Some("ACTIVE".into()),
+        );
+        store.insert_with_metadata(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "retired-tutorial",
+            StoredBlob {
+                bytes: gzip_payload(b"<html>retired</html>"),
+                content_hash: "h-ret".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+            Some("PUBLIC".into()),
+            Some("INACTIVE".into()),
+        );
+
+        let mut cfg = base_config();
+        let route = &mut cfg.blob_routes[0];
+        route.passthrough_suffixes = vec![".md".into(), "/provenance".into(), "/skill".into()];
+        route.passthrough_accept_types = vec!["text/markdown".into()];
+        route.visibility_table = Some("COM_SAP_DEVELOPERS_IMS_TUTORIALS".into());
+        route.status_column = Some("STATUS".into());
+        route.response_headers.insert(
+            "Link".into(),
+            "</tutorials/{key}.md>; rel=\"alternate\"; type=\"text/markdown\"".into(),
+        );
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_blob_store(cfg, store, proxy).unwrap();
+        let app = edge.router();
+
+        // 1. Standard browser Accept (text/html, */*) hits Rust zero-gunzip cache + emits Link & Vary: Accept-Encoding, Accept
+        let r_html = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/tutorials/cap-intro")
+                    .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_html.status(), StatusCode::OK);
+        assert_eq!(
+            r_html.headers().get(header::VARY).unwrap(),
+            "Accept-Encoding, Accept"
+        );
+        assert_eq!(
+            r_html.headers().get(header::LINK).unwrap(),
+            "</tutorials/cap-intro.md>; rel=\"alternate\"; type=\"text/markdown\""
+        );
+
+        // 2. Conditional 304 also carries the templated Link header & Vary
+        let r_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/tutorials/cap-intro")
+                    .header(header::IF_NONE_MATCH, "\"h-cap\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            r_304.headers().get(header::LINK).unwrap(),
+            "</tutorials/cap-intro.md>; rel=\"alternate\"; type=\"text/markdown\""
+        );
+
+        // 3. Explicit Accept: text/markdown bypasses Rust BLOB cache to CAP
+        let r_neg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/tutorials/cap-intro")
+                    .header(header::ACCEPT, "text/markdown")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_neg.status(), StatusCode::OK);
+        assert!(r_neg.headers().get(HEADER_CONTENT_SOURCE).is_none());
+        assert_eq!(
+            r_neg
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"# Negotiated Markdown"
+        );
+
+        // 4. Suffix passthrough routes (.md, /provenance, /skill) all forward to CAP
+        for (uri, expected) in [
+            (
+                "/content/tutorials/cap-intro.md",
+                b"# CAP Intro Markdown".as_slice(),
+            ),
+            (
+                "/content/tutorials/cap-intro/provenance",
+                br#"{"signed":true}"#.as_slice(),
+            ),
+            (
+                "/content/tutorials/cap-intro/skill",
+                b"skill-bundle".as_slice(),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                expected
+            );
+        }
+
+        // 5. INACTIVE status bypasses public edge cache and forwards to CAP (404)
+        let r_inactive = app
+            .oneshot(
+                Request::builder()
+                    .uri("/content/tutorials/retired-tutorial")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_inactive.status(), StatusCode::NOT_FOUND);
     }
 }

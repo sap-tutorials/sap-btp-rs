@@ -186,6 +186,13 @@ impl HanaBlobStore {
             let q_vis_key =
                 quote_sql_identifier("visibility_key_column", &route.visibility_key_column)?;
             let q_vis_col = quote_sql_identifier("visibility_column", &route.visibility_column)?;
+            let status_select = match &route.status_column {
+                Some(status_col) => {
+                    let q_status = quote_sql_identifier("status_column", status_col)?;
+                    format!(", v.{q_status}")
+                }
+                None => String::new(),
+            };
             let order_clause = match order_by_column {
                 Some(col) => {
                     let q_order = quote_sql_identifier("fallback_version_column", col)?;
@@ -194,7 +201,7 @@ impl HanaBlobStore {
                 None => String::new(),
             };
             return Ok(format!(
-                "SELECT TOP 1 c.{q_hash}, c.{q_mime}, c.{q_blob}, v.{q_vis_col} \
+                "SELECT TOP 1 c.{q_hash}, c.{q_mime}, c.{q_blob}, v.{q_vis_col}{status_select} \
                  FROM {q_table} AS c \
                  LEFT JOIN {q_vis_table} AS v ON v.{q_vis_key} = c.{q_key} \
                  WHERE c.{q_key} = '{escaped_key}'{order_clause}"
@@ -331,6 +338,17 @@ async fn extract_combined_row(
         if route.should_bypass_visibility(visibility.as_deref()) {
             return Ok(ExtractedRow::BypassToUpstream);
         }
+        if route.status_column.is_some() {
+            let status_val = iter.next().ok_or_else(|| {
+                CapEdgeError::Database(
+                    "status-guarded BLOB query returned fewer than 5 columns".into(),
+                )
+            })?;
+            let status = hdb_value_to_string(status_val).await?;
+            if route.should_bypass_status(status.as_deref()) {
+                return Ok(ExtractedRow::BypassToUpstream);
+            }
+        }
     }
 
     let content_hash = hdb_value_to_string(hash_val).await?.unwrap_or_default();
@@ -405,6 +423,7 @@ pub(crate) async fn hdb_value_to_string(val: HdbValue<'_>) -> Result<Option<Stri
 struct InMemoryEntry {
     blob: StoredBlob,
     visibility: Option<String>,
+    status: Option<String>,
 }
 
 /// Thread-safe in-memory [`BlobStore`] keyed by `(table, key)`.
@@ -430,6 +449,7 @@ impl InMemoryBlobStore {
                 InMemoryEntry {
                     blob,
                     visibility: None,
+                    status: None,
                 },
             );
         }
@@ -444,12 +464,26 @@ impl InMemoryBlobStore {
         blob: StoredBlob,
         visibility: impl Into<String>,
     ) {
+        self.insert_with_metadata(table, key, blob, Some(visibility.into()), None);
+    }
+
+    /// Insert a [`StoredBlob`] into `table` under `key` along with optional visibility and
+    /// lifecycle status metadata (e.g. `status = Some("INACTIVE")`).
+    pub fn insert_with_metadata(
+        &self,
+        table: impl Into<String>,
+        key: impl Into<String>,
+        blob: StoredBlob,
+        visibility: Option<String>,
+        status: Option<String>,
+    ) {
         if let Ok(mut guard) = self.entries.write() {
             guard.insert(
                 (table.into(), key.into()),
                 InMemoryEntry {
                     blob,
-                    visibility: Some(visibility.into()),
+                    visibility,
+                    status,
                 },
             );
         }
@@ -488,7 +522,8 @@ impl BlobStore for InMemoryBlobStore {
 
             if let Some(entry) = guard.get(&(route.table.clone(), key.to_string())) {
                 if route.visibility_table.is_some()
-                    && route.should_bypass_visibility(entry.visibility.as_deref())
+                    && (route.should_bypass_visibility(entry.visibility.as_deref())
+                        || route.should_bypass_status(entry.status.as_deref()))
                 {
                     return Ok(BlobLookup::BypassToUpstream);
                 }
@@ -499,7 +534,8 @@ impl BlobStore for InMemoryBlobStore {
                 && let Some(entry) = guard.get(&(fallback.clone(), key.to_string()))
             {
                 if route.visibility_table.is_some()
-                    && route.should_bypass_visibility(entry.visibility.as_deref())
+                    && (route.should_bypass_visibility(entry.visibility.as_deref())
+                        || route.should_bypass_status(entry.status.as_deref()))
                 {
                     return Ok(BlobLookup::BypassToUpstream);
                 }
@@ -673,6 +709,76 @@ mod tests {
         );
         assert!(matches!(
             store.fetch(&route, "public-slug").await.unwrap(),
+            BlobLookup::Hit(_)
+        ));
+    }
+
+    #[test]
+    fn builds_single_roundtrip_left_join_sql_with_visibility_and_status_column() {
+        let mut route = BlobRouteConfig::new(
+            "/content/tutorials/",
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+        );
+        route.visibility_table = Some("COM_SAP_DEVELOPERS_IMS_TUTORIALS".to_string());
+        route.status_column = Some("STATUS".to_string());
+
+        let sql = HanaBlobStore::build_fetch_sql(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            &route,
+            "cap-intro",
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            sql,
+            "SELECT TOP 1 c.\"CONTENTHASH\", c.\"MIMETYPE\", c.\"CONTENT\", v.\"VISIBILITY\", v.\"STATUS\" \
+             FROM \"COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT\" AS c \
+             LEFT JOIN \"COM_SAP_DEVELOPERS_IMS_TUTORIALS\" AS v ON v.\"SLUG\" = c.\"SLUG\" \
+             WHERE c.\"SLUG\" = 'cap-intro'"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_enforces_inactive_status_bypass_when_configured() {
+        let store = InMemoryBlobStore::new();
+        let mut route = BlobRouteConfig::new("/content/tutorials/", "PRIMARY_TBL");
+        route.visibility_table = Some("TUTORIALS_META".to_string());
+        route.status_column = Some("STATUS".to_string());
+
+        store.insert_with_metadata(
+            "PRIMARY_TBL",
+            "deleted-slug",
+            StoredBlob {
+                bytes: Bytes::from_static(b"stale-html"),
+                content_hash: "hd".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: false,
+                source_label: "rust-edge-db",
+            },
+            Some("PUBLIC".into()),
+            Some("INACTIVE".into()),
+        );
+        store.insert_with_metadata(
+            "PRIMARY_TBL",
+            "active-slug",
+            StoredBlob {
+                bytes: Bytes::from_static(b"active-html"),
+                content_hash: "ha".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: false,
+                source_label: "rust-edge-db",
+            },
+            Some("PUBLIC".into()),
+            Some("ACTIVE".into()),
+        );
+
+        assert_eq!(
+            store.fetch(&route, "deleted-slug").await.unwrap(),
+            BlobLookup::BypassToUpstream
+        );
+        assert!(matches!(
+            store.fetch(&route, "active-slug").await.unwrap(),
             BlobLookup::Hit(_)
         ));
     }

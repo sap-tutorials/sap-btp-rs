@@ -1,8 +1,10 @@
 //! Declarative configuration for `sap-cap-edge` (loadable from `cap-edge.toml`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use http::header::HeaderName;
 use serde::{Deserialize, Serialize};
 
 use crate::blob_store::{validate_sql_identifier, validate_table_identifier};
@@ -174,10 +176,27 @@ pub struct BlobRouteConfig {
     #[serde(default)]
     pub passthrough_prefixes: Vec<String>,
 
+    /// Key suffixes (case-insensitive) that bypass the Rust BLOB fast-path and fall through
+    /// directly to CAP `cds-serve` (e.g. `[".md", "/provenance", "/skill"]`).
+    #[serde(default)]
+    pub passthrough_suffixes: Vec<String>,
+
+    /// Explicit `Accept` media types (case-insensitive, e.g. `["text/markdown"]`) that bypass
+    /// the Rust BLOB fast-path and forward to CAP `cds-serve` for content negotiation when
+    /// requested with quality `q > 0`. Wildcard ranges (`*/*`, `text/*`) do not trigger bypass.
+    #[serde(default)]
+    pub passthrough_accept_types: Vec<String>,
+
     /// `Cache-Control` response header value
     /// (default `"public, max-age=300, stale-while-revalidate=3600"`).
     #[serde(default = "default_cache_control")]
     pub cache_control: String,
+
+    /// Optional extra HTTP response headers appended to `200 OK` and `304 Not Modified` responses.
+    /// Values may include the `{key}` placeholder, which is replaced with the canonical lookup key
+    /// (e.g. `Link = "</tutorials/{key}.md>; rel=\"alternate\"; type=\"text/markdown\""`).
+    #[serde(default)]
+    pub response_headers: BTreeMap<String, String>,
 
     /// Optional HANA visibility metadata table joined in a single roundtrip to guard
     /// restricted / role-gated content (e.g. `"COM_SAP_DEVELOPERS_IMS_TUTORIALS"`).
@@ -196,6 +215,16 @@ pub struct BlobRouteConfig {
     /// and forward directly to CAP `cds-serve` (default `["ROLE_GATED"]`).
     #[serde(default = "default_bypass_visibility_values")]
     pub bypass_visibility_values: Vec<String>,
+
+    /// Optional lifecycle status column on `visibility_table` (e.g. `"STATUS"`), fetched in the
+    /// same single-roundtrip `LEFT JOIN` to bypass soft-deleted / inactive rows.
+    #[serde(default)]
+    pub status_column: Option<String>,
+
+    /// Status values on `status_column` (matched case-insensitively) that bypass the public edge
+    /// cache and forward directly to CAP `cds-serve` (default `["INACTIVE"]`).
+    #[serde(default = "default_bypass_status_values")]
+    pub bypass_status_values: Vec<String>,
 }
 
 impl BlobRouteConfig {
@@ -215,21 +244,36 @@ impl BlobRouteConfig {
             stored_gzip: true,
             lowercase_canonical_redirect: true,
             passthrough_prefixes: Vec::new(),
+            passthrough_suffixes: Vec::new(),
+            passthrough_accept_types: Vec::new(),
             cache_control: default_cache_control(),
+            response_headers: BTreeMap::new(),
             visibility_table: None,
             visibility_key_column: default_visibility_key_column(),
             visibility_column: default_visibility_column(),
             bypass_visibility_values: default_bypass_visibility_values(),
+            status_column: None,
+            bypass_status_values: default_bypass_status_values(),
         }
     }
 
-    /// Validate path prefix and all SQL table/column identifiers on this route.
+    /// Validate path prefix, response header templates, and all SQL table/column identifiers on this route.
     pub fn validate(&self) -> Result<()> {
         if !self.path_prefix.starts_with('/') || self.path_prefix.len() < 2 {
             return Err(CapEdgeError::Config(format!(
                 "blob route path_prefix must start with '/' and be non-root: {:?}",
                 self.path_prefix
             )));
+        }
+        for (name, value) in &self.response_headers {
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                CapEdgeError::Config(format!("invalid response_headers header name: {name:?}"))
+            })?;
+            if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                return Err(CapEdgeError::Config(format!(
+                    "response_headers value for {name:?} contains forbidden control characters"
+                )));
+            }
         }
         self.validate_identifiers()
     }
@@ -252,6 +296,9 @@ impl BlobRouteConfig {
         }
         validate_sql_identifier("visibility_key_column", &self.visibility_key_column)?;
         validate_sql_identifier("visibility_column", &self.visibility_column)?;
+        if let Some(status_col) = &self.status_column {
+            validate_sql_identifier("status_column", status_col)?;
+        }
         Ok(())
     }
 
@@ -265,6 +312,21 @@ impl BlobRouteConfig {
         self.bypass_visibility_values
             .iter()
             .any(|blocked| blocked.trim().eq_ignore_ascii_case(vis))
+    }
+
+    /// Return `true` if `status` matches (case-insensitively) any configured
+    /// [`Self::bypass_status_values`] entry (evaluated when [`Self::status_column`] is set).
+    #[must_use]
+    pub fn should_bypass_status(&self, status: Option<&str>) -> bool {
+        if self.status_column.is_none() {
+            return false;
+        }
+        let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.bypass_status_values
+            .iter()
+            .any(|blocked| blocked.trim().eq_ignore_ascii_case(st))
     }
 
     /// Return the path prefix normalized to always end with `'/'`.
@@ -297,15 +359,24 @@ impl BlobRouteConfig {
         Some(key)
     }
 
-    /// Return `true` if `key` matches any configured [`Self::passthrough_prefixes`].
+    /// Return `true` if `key` matches any configured [`Self::passthrough_prefixes`] or
+    /// [`Self::passthrough_suffixes`].
     #[must_use]
     pub fn is_passthrough(&self, key: &str) -> bool {
-        if self.passthrough_prefixes.is_empty() {
+        if self.passthrough_prefixes.is_empty() && self.passthrough_suffixes.is_empty() {
             return false;
         }
         let lower = key.to_ascii_lowercase();
-        self.passthrough_prefixes.iter().any(|prefix| {
-            key.starts_with(prefix) || lower.starts_with(&prefix.to_ascii_lowercase())
+        let prefix_hit = self.passthrough_prefixes.iter().any(|prefix| {
+            !prefix.is_empty()
+                && (key.starts_with(prefix) || lower.starts_with(&prefix.to_ascii_lowercase()))
+        });
+        if prefix_hit {
+            return true;
+        }
+        self.passthrough_suffixes.iter().any(|suffix| {
+            !suffix.is_empty()
+                && (key.ends_with(suffix) || lower.ends_with(&suffix.to_ascii_lowercase()))
         })
     }
 }
@@ -514,6 +585,10 @@ fn default_visibility_column() -> String {
 
 fn default_bypass_visibility_values() -> Vec<String> {
     vec!["ROLE_GATED".to_string()]
+}
+
+fn default_bypass_status_values() -> Vec<String> {
+    vec!["INACTIVE".to_string()]
 }
 
 fn default_coherence_table() -> String {

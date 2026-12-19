@@ -73,6 +73,7 @@ pub struct RouteMatcher {
     regex_set: RegexSet,
     routes: Vec<CompiledRoute>,
     configured_auth_paths: Vec<String>,
+    delegate_prefixes: Vec<String>,
 }
 
 impl RouteMatcher {
@@ -152,6 +153,44 @@ impl RouteMatcher {
             regex_set,
             routes: compiled_routes,
             configured_auth_paths,
+            delegate_prefixes: Vec::new(),
+        })
+    }
+
+    /// Register additional path prefixes that MUST always fail closed to the supervised
+    /// Node `@sap/approuter` process (for example custom `insertMiddleware.first` handlers
+    /// registered in an application's `server.js` such as `/.well-known/mcp*`, `/search`,
+    /// or `/sitemap_index.xml`).
+    ///
+    /// Matching rules:
+    /// - Entries ending with `*` (e.g. `"/.well-known/mcp*"`) match any path starting with
+    ///   the prefix before `*`.
+    /// - All other entries match either the exact path or a path segment boundary
+    ///   (`"/search"` matches `"/search"` and `"/search/foo"`, but not `"/search-results"`).
+    #[must_use]
+    pub fn with_delegate_prefixes(mut self, prefixes: impl IntoIterator<Item = String>) -> Self {
+        for raw in prefixes {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.starts_with('/') {
+                self.delegate_prefixes.push(trimmed.to_string());
+            }
+        }
+        self
+    }
+
+    /// Returns `true` if `path_and_query` matches any configured `delegate_prefixes` entry.
+    #[must_use]
+    pub fn is_delegated_prefix(&self, path_and_query: &str) -> bool {
+        if self.delegate_prefixes.is_empty() {
+            return false;
+        }
+        let pathname = strip_query_and_fragment(path_and_query);
+        self.delegate_prefixes.iter().any(|prefix| {
+            if let Some(stem) = prefix.strip_suffix('*') {
+                pathname.starts_with(stem)
+            } else {
+                matches_path_segment(pathname, prefix)
+            }
         })
     }
 
@@ -216,7 +255,7 @@ impl RouteMatcher {
     /// - Any mutating HTTP method (anything other than `GET`, `HEAD`, `OPTIONS`) when `csrfProtection != Some(false)`
     #[must_use]
     pub fn classify(&self, method: &Method, path_and_query: &str) -> RouteAction {
-        if self.is_reserved_auth_path(path_and_query) {
+        if self.is_delegated_prefix(path_and_query) || self.is_reserved_auth_path(path_and_query) {
             return RouteAction::DelegateToNode;
         }
         let Some(matched) = self.match_route_for_method(method, path_and_query) else {
@@ -228,7 +267,9 @@ impl RouteMatcher {
     /// Classify an already-matched route for the given HTTP `method`.
     #[must_use]
     pub fn classify_matched(&self, method: &Method, matched: &MatchedRoute) -> RouteAction {
-        if self.is_reserved_auth_path(&matched.original_path_and_query) {
+        if self.is_delegated_prefix(&matched.original_path_and_query)
+            || self.is_reserved_auth_path(&matched.original_path_and_query)
+        {
             return RouteAction::DelegateToNode;
         }
         if matched.delegate_only {
@@ -648,6 +689,57 @@ mod tests {
         assert!(matches!(
             err,
             XsRouterError::InvalidRouteRegex { index: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn delegate_prefixes_force_node_delegation_with_segment_and_wildcard_semantics() {
+        let config = XsAppConfig::from_json_str(REALISTIC_XS_APP).unwrap();
+        let matcher = RouteMatcher::compile(&config)
+            .unwrap()
+            .with_delegate_prefixes(vec![
+                "/.well-known/mcp*".into(),
+                "/.well-known/security.txt".into(),
+                "/sitemap_index.xml".into(),
+                "/search".into(),
+                "/mcp-auth/".into(),
+            ]);
+
+        // Wildcard prefix /.well-known/mcp* matches /.well-known/mcp and /.well-known/mcp.json
+        assert_eq!(
+            matcher.classify(&Method::GET, "/.well-known/mcp"),
+            RouteAction::DelegateToNode
+        );
+        assert_eq!(
+            matcher.classify(&Method::GET, "/.well-known/mcp.json?v=1"),
+            RouteAction::DelegateToNode
+        );
+        // Exact file & segment matches
+        assert_eq!(
+            matcher.classify(&Method::GET, "/.well-known/security.txt"),
+            RouteAction::DelegateToNode
+        );
+        assert_eq!(
+            matcher.classify(&Method::GET, "/sitemap_index.xml"),
+            RouteAction::DelegateToNode
+        );
+        assert_eq!(
+            matcher.classify(&Method::GET, "/search?q=cap"),
+            RouteAction::DelegateToNode
+        );
+        assert_eq!(
+            matcher.classify(&Method::GET, "/search/tutorials"),
+            RouteAction::DelegateToNode
+        );
+        assert_eq!(
+            matcher.classify(&Method::GET, "/mcp-auth/token"),
+            RouteAction::DelegateToNode
+        );
+
+        // Segment safety: /search MUST NOT capture /search-results (which still hits static catch-all)
+        assert!(matches!(
+            matcher.classify(&Method::GET, "/search-results.html"),
+            RouteAction::StaticLocal { .. }
         ));
     }
 }

@@ -48,7 +48,7 @@ pub use config::{
     DEFAULT_LOAD_SHED_RETRY_AFTER_SECS, DEFAULT_MAX_CONCURRENT_DB_READS, RateLimitRule,
 };
 pub use edge::{
-    CapEdge, EdgeStats, HEADER_CONTENT_SOURCE, SOURCE_EDGE_CACHE, accepts_gzip,
+    CapEdge, EdgeStats, HEADER_CONTENT_SOURCE, SOURCE_EDGE_CACHE, accepts_gzip, accepts_media_type,
     if_none_match_matches,
 };
 pub use error::{CapEdgeError, Result};

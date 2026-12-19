@@ -650,10 +650,14 @@ mod tests {
             .apply_auth_headers(http.get(&basic_dest.url), None)
             .build()
             .unwrap();
-        // base64("alice:secret") == "YWxpY2U6c2VjcmV0"
+        use base64::Engine as _;
+        let expected_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("alice:secret")
+        );
         assert_eq!(
             req.headers().get("authorization").unwrap(),
-            "Basic YWxpY2U6c2VjcmV0"
+            expected_basic.as_str()
         );
 
         // 3. Forward caller JWT

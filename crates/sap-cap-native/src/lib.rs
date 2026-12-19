@@ -5,13 +5,18 @@
 //! - [`jaccard_similarity`] / [`is_memory_duplicate`]
 //! - [`validate_select_sql`] (`sqlparser` AST SELECT-only guard)
 //! - [`validate_readonly_sparql`] (`spargebra` SPARQL 1.1 read-only & SSRF guard)
+//! - [`aggregate_co_completions`] / [`compute_pagerank`] / [`compute_wcc`] / [`extract_step_text`]
 
 use std::collections::HashSet;
 
+use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 use sap_cap_guardrails::{
-    DEFAULT_DUPLICATE_THRESHOLD, GuardrailCategory, MemoryGuardConfig, SparqlGuardConfig,
-    SparqlQueryKind, SqlGuardConfig, compute_memory_hash as core_compute_memory_hash,
+    DEFAULT_DUPLICATE_THRESHOLD, GuardrailCategory, MemoryGuardConfig, PageRankConfig,
+    SparqlGuardConfig, SparqlQueryKind, SqlGuardConfig,
+    aggregate_co_completions as core_aggregate_co_completions,
+    compute_memory_hash as core_compute_memory_hash, compute_pagerank as core_compute_pagerank,
+    compute_wcc as core_compute_wcc, extract_step_text as core_extract_step_text,
     is_duplicate_of_any, jaccard_similarity as core_jaccard_similarity,
     sanitize_memory_text as core_sanitize_memory_text, validate_memory,
     validate_readonly_sparql as core_validate_readonly_sparql,
@@ -310,6 +315,194 @@ pub fn validate_readonly_sparql(
     }
 }
 
+/// Input completion record for [`aggregate_co_completions`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct CoCompletionRecordJs {
+    /// User identifier.
+    pub user_id: String,
+    /// Completed tutorial slug.
+    pub slug: String,
+}
+
+/// Aggregated directed co-completion edge returned by [`aggregate_co_completions`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct CoCompletionRowJs {
+    /// Source tutorial slug.
+    pub source_slug: String,
+    /// Co-completed neighbor tutorial slug.
+    pub target_slug: String,
+    /// Number of distinct users who completed both tutorials.
+    pub score: u32,
+}
+
+/// Undirected graph edge input for [`compute_pagerank`] and [`compute_wcc`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct GraphEdgeJs {
+    /// Source vertex key.
+    pub source: String,
+    /// Target vertex key.
+    pub target: String,
+}
+
+/// Optional tuning parameters for [`compute_pagerank`].
+#[napi(object)]
+#[derive(Debug, Default, Clone)]
+pub struct PageRankOptionsJs {
+    /// Damping factor `alpha` (defaults to `0.85`).
+    pub damping: Option<f64>,
+    /// Maximum number of power-iteration rounds (defaults to `100`).
+    pub max_iterations: Option<u32>,
+    /// L1-norm convergence tolerance (defaults to `1e-6`).
+    pub tolerance: Option<f64>,
+}
+
+/// Per-vertex PageRank score entry returned by [`compute_pagerank`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct VertexRankJs {
+    /// Vertex key matching the input `vertices` array.
+    pub vertex_key: String,
+    /// Computed PageRank score in `[0.0, 1.0]`.
+    pub score: f64,
+}
+
+/// Result returned by [`compute_pagerank`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct PageRankResultJs {
+    /// Per-vertex scores in input vertex order.
+    pub scores: Vec<VertexRankJs>,
+    /// Number of iterations executed.
+    pub iterations: u32,
+    /// Whether the L1 delta fell below `tolerance`.
+    pub converged: bool,
+}
+
+/// Per-vertex weakly-connected component assignment returned by [`compute_wcc`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct WccAssignmentJs {
+    /// Vertex key matching the input `vertices` array.
+    pub vertex_key: String,
+    /// Union-find root vertex key for this component.
+    pub component_id: String,
+    /// Number of vertices in this component.
+    pub component_size: u32,
+}
+
+/// Result returned by [`compute_wcc`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct WccResultJs {
+    /// Per-vertex component assignments in input vertex order.
+    pub components: Vec<WccAssignmentJs>,
+    /// Total number of distinct weakly-connected components.
+    pub component_count: u32,
+}
+
+/// Extracted plain-text step chunk returned by [`extract_step_text`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct StepTextRecordJs {
+    /// Positive 1-based step number from `data-step="<N>"`.
+    pub step_number: u32,
+    /// Normalized, entity-decoded, sentence-truncated step text.
+    pub text: String,
+    /// Character count of `text`.
+    pub char_count: u32,
+}
+
+/// Aggregate tutorial co-completion pairs off-heap using dense `u32` IDs and flat `u64` pair keys.
+#[napi]
+pub fn aggregate_co_completions(
+    records: Vec<CoCompletionRecordJs>,
+    top_n: Option<u32>,
+) -> Vec<CoCompletionRowJs> {
+    let tuples: Vec<(String, String)> = records.into_iter().map(|r| (r.user_id, r.slug)).collect();
+    let limit = top_n.map_or(0, |n| n as usize);
+    core_aggregate_co_completions(&tuples, limit)
+        .into_iter()
+        .map(|row| CoCompletionRowJs {
+            source_slug: row.source_slug,
+            target_slug: row.target_slug,
+            score: row.score,
+        })
+        .collect()
+}
+
+/// Compute undirected PageRank with dangling-node mass redistribution and L1 convergence check.
+#[napi]
+pub fn compute_pagerank(
+    vertices: Vec<String>,
+    edges: Vec<GraphEdgeJs>,
+    options: Option<PageRankOptionsJs>,
+) -> PageRankResultJs {
+    let opts = options.unwrap_or_default();
+    let mut cfg = PageRankConfig::default();
+    if let Some(damping) = opts.damping {
+        cfg.damping = damping;
+    }
+    if let Some(max_iterations) = opts.max_iterations {
+        cfg.max_iterations = max_iterations;
+    }
+    if let Some(tolerance) = opts.tolerance {
+        cfg.tolerance = tolerance;
+    }
+
+    let edge_tuples: Vec<(String, String)> =
+        edges.into_iter().map(|e| (e.source, e.target)).collect();
+    let out = core_compute_pagerank(&vertices, &edge_tuples, cfg);
+    PageRankResultJs {
+        scores: out
+            .scores
+            .into_iter()
+            .map(|s| VertexRankJs {
+                vertex_key: s.vertex_key,
+                score: s.score,
+            })
+            .collect(),
+        iterations: out.iterations,
+        converged: out.converged,
+    }
+}
+
+/// Compute weakly-connected components via iterative path-compression union-find by rank.
+#[napi]
+pub fn compute_wcc(vertices: Vec<String>, edges: Vec<GraphEdgeJs>) -> WccResultJs {
+    let edge_tuples: Vec<(String, String)> =
+        edges.into_iter().map(|e| (e.source, e.target)).collect();
+    let out = core_compute_wcc(&vertices, &edge_tuples);
+    WccResultJs {
+        components: out
+            .components
+            .into_iter()
+            .map(|c| WccAssignmentJs {
+                vertex_key: c.vertex_key,
+                component_id: c.component_id,
+                component_size: c.component_size,
+            })
+            .collect(),
+        component_count: out.component_count,
+    }
+}
+
+/// Decompress gzipped tutorial HTML and extract plain text from root-level `[data-step]` containers.
+#[napi]
+pub fn extract_step_text(gz_buffer: Buffer, max_chunk_chars: Option<u32>) -> Vec<StepTextRecordJs> {
+    let limit = max_chunk_chars.map_or(0, |n| n as usize);
+    core_extract_step_text(gz_buffer.as_ref(), limit)
+        .into_iter()
+        .map(|rec| StepTextRecordJs {
+            step_number: rec.step_number,
+            text: rec.text,
+            char_count: rec.char_count,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +552,54 @@ mod tests {
         );
         assert!(!sparql_bad.valid);
         assert!(sparql_bad.has_service_clause);
+    }
+
+    #[test]
+    fn compute_bridges_round_trip() {
+        let co = aggregate_co_completions(
+            vec![
+                CoCompletionRecordJs {
+                    user_id: "u1".into(),
+                    slug: "a".into(),
+                },
+                CoCompletionRecordJs {
+                    user_id: "u1".into(),
+                    slug: "b".into(),
+                },
+            ],
+            Some(10),
+        );
+        assert_eq!(co.len(), 2);
+        assert_eq!(co[0].source_slug, "a");
+        assert_eq!(co[0].target_slug, "b");
+        assert_eq!(co[0].score, 1);
+
+        let pr = compute_pagerank(
+            vec!["hub".into(), "s1".into(), "s2".into()],
+            vec![
+                GraphEdgeJs {
+                    source: "hub".into(),
+                    target: "s1".into(),
+                },
+                GraphEdgeJs {
+                    source: "hub".into(),
+                    target: "s2".into(),
+                },
+            ],
+            None,
+        );
+        assert!(pr.converged);
+        assert!(pr.scores[0].score > pr.scores[1].score);
+
+        let wcc = compute_wcc(
+            vec!["a".into(), "b".into(), "c".into()],
+            vec![GraphEdgeJs {
+                source: "a".into(),
+                target: "b".into(),
+            }],
+        );
+        assert_eq!(wcc.component_count, 2);
+        assert_eq!(wcc.components[0].component_size, 2);
+        assert_eq!(wcc.components[2].component_size, 1);
     }
 }

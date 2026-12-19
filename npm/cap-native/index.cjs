@@ -72,4 +72,8 @@ module.exports = {
   isMemoryDuplicate: nativeBinding.isMemoryDuplicate,
   validateSelectSql: nativeBinding.validateSelectSql,
   validateReadonlySparql: nativeBinding.validateReadonlySparql,
+  aggregateCoCompletions: nativeBinding.aggregateCoCompletions,
+  computePagerank: nativeBinding.computePagerank,
+  computeWcc: nativeBinding.computeWcc,
+  extractStepText: nativeBinding.extractStepText,
 };

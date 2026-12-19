@@ -2847,6 +2847,7 @@ dependencies = [
 name = "sap-cap-guardrails"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "regex",
  "serde",
  "serde_json",

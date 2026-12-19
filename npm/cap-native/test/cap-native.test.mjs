@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { gzipSync } from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const capNative = require('../index.cjs');
@@ -63,7 +64,48 @@ assert.equal(sparqlSsrf.hasServiceClause, true);
 const sparqlMut = capNative.validateReadonlySparql('DELETE WHERE { ?s ?p ?o }');
 assert.equal(sparqlMut.valid, false);
 
-// 6. Micro-benchmark (5,000 calls across all 3 engines directly from Node.js!)
+// 6. Track 5 off-heap compute & HTML step-text extractor
+const coRows = capNative.aggregateCoCompletions(
+  [
+    { userId: 'u1', slug: 'cap-a' },
+    { userId: 'u1', slug: 'cap-b' },
+    { userId: 'u1', slug: 'cap-a' },
+    { userId: 'u2', slug: 'cap-a' },
+    { userId: 'u2', slug: 'cap-b' },
+  ],
+  10
+);
+assert.deepEqual(coRows, [
+  { sourceSlug: 'cap-a', targetSlug: 'cap-b', score: 2 },
+  { sourceSlug: 'cap-b', targetSlug: 'cap-a', score: 2 },
+]);
+
+const pr = capNative.computePagerank(
+  ['hub', 's1', 's2', 's3'],
+  [
+    { source: 'hub', target: 's1' },
+    { source: 'hub', target: 's2' },
+    { source: 'hub', target: 's3' },
+  ]
+);
+assert.equal(pr.converged, true);
+const prMap = new Map(pr.scores.map((s) => [s.vertexKey, s.score]));
+assert.ok(prMap.get('hub') > prMap.get('s1'));
+
+const wcc = capNative.computeWcc(['a', 'b', 'c'], [{ source: 'a', target: 'b' }]);
+assert.equal(wcc.componentCount, 2);
+
+const gzHtml = gzipSync(
+  Buffer.from(
+    '<main><section data-step="1"><h2>Init</h2><p>Run cds &amp; test.</p><button data-step="1">Done</button></section></main>'
+  )
+);
+const steps = capNative.extractStepText(gzHtml, 8000);
+assert.equal(steps.length, 1);
+assert.equal(steps[0].stepNumber, 1);
+assert.ok(steps[0].text.includes('Run cds & test.'));
+
+// 7. Micro-benchmark (5,000 calls across all 3 engines directly from Node.js!)
 const N = 5000;
 const tMem = performance.now();
 for (let i = 0; i < N; i++) capNative.checkMemoryGuardrails('Prefers CAP Node.js on SAP BTP Cloud Foundry');

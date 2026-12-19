@@ -14,10 +14,21 @@
 //!   all SPARQL Update statements and recursively blocking `SERVICE` federation clauses
 //!   (including inside `OPTIONAL`, `UNION`, `MINUS`, `GRAPH`, subqueries, and `FILTER EXISTS`)
 //!   to prevent SSRF attacks.
+//! - [`compute`]: Off-heap compute engines and pure-Rust HTML step text extraction
+//!   (co-completion pair aggregation, undirected PageRank, weakly-connected components, and
+//!   root-level `[data-step]` HTML extraction).
 
+pub mod compute;
 pub mod memory;
 pub mod sparql;
 pub mod sql;
+
+pub use compute::{
+    CoCompletionRow, DEFAULT_CO_COMPLETION_TOP_N, DEFAULT_MAX_CHUNK_CHARS,
+    DEFAULT_PAGERANK_DAMPING, DEFAULT_PAGERANK_MAX_ITERATIONS, DEFAULT_PAGERANK_TOLERANCE,
+    PageRankConfig, PageRankOutput, StepTextRecord, VertexRank, WccAssignment, WccOutput,
+    aggregate_co_completions, compute_pagerank, compute_wcc, extract_step_text,
+};
 
 pub use memory::{
     DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_MAX_LENGTH, DEFAULT_MIN_LENGTH, GuardrailCategory,

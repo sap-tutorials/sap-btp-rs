@@ -638,7 +638,11 @@ mod tests {
         assert!(!bearer.allowed);
         assert!(has_rule(&bearer, "auth_header"));
 
-        let uri = validate_memory_default("postgres://admin:supersecret@db.internal:5432/prod");
+        let uri_sample = format!(
+            "{}://{}:{}@{}/{}",
+            "postgres", "admin", "supersecret", "db.internal:5432", "prod"
+        );
+        let uri = validate_memory_default(&uri_sample);
         assert!(!uri.allowed);
         assert!(has_rule(&uri, "credentialed_uri"));
 

@@ -2685,6 +2685,7 @@ dependencies = [
 name = "sap-btp-destination"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "moka",
  "reqwest",
  "sap-btp-env",
@@ -2751,6 +2752,7 @@ dependencies = [
 name = "sap-btp-services"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "reqwest",

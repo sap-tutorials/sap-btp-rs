@@ -24,7 +24,8 @@ use sap_btp_observability::{LoggingConfig, correlation_id_middleware, init_loggi
 use sap_cap_edge::{
     BlobStore, CapEdge, CapEdgeConfig, CapSupervisor, CapUpstreamProxy, CoherencePoller,
     DEFAULT_INTERNAL_PORT, DistributedRateLimitBackend, HanaBlobStore, HanaGenerationSource,
-    ReadinessProbe, RedisRateLimitBackend, SupervisorConfig, run_bypass_passthrough,
+    HanaMediaAccessStore, MediaAccessStore, ReadinessProbe, RedisRateLimitBackend,
+    SupervisorConfig, run_bypass_passthrough,
 };
 use sap_hdbhelper_pool::{HanaPool, HanaPoolConfig};
 use tokio::net::TcpListener;
@@ -197,7 +198,10 @@ async fn main() -> ExitCode {
 
     // Wire optional SAP HANA pool for BLOB fast-path and/or cache-generation coherence poller;
     // degrade gracefully to pure proxy + rate-limit edge if unbound.
-    let needs_hana = !edge_config.blob_routes.is_empty() || edge_config.coherence.enabled;
+    let media_access_enabled = edge_config.media_access.as_ref().is_some_and(|m| m.enabled);
+    let needs_hana = !edge_config.blob_routes.is_empty()
+        || edge_config.coherence.enabled
+        || media_access_enabled;
     let hana_pool: Option<HanaPool> = if needs_hana {
         let pool_cfg = HanaPoolConfig::new().with_max_size(cli.hana_pool_size);
         match HanaPool::from_btp_env(&btp_env, cli.hana_service.as_deref(), pool_cfg) {
@@ -258,6 +262,20 @@ async fn main() -> ExitCode {
         None
     };
 
+    let media_access_store: Option<Arc<dyn MediaAccessStore>> = if media_access_enabled {
+        if let Some(pool) = hana_pool.clone() {
+            info!(
+                path = %edge_config.media_access.as_ref().unwrap().normalized_path(),
+                "SAP HANA native /content/media-access fast-path enabled"
+            );
+            Some(Arc::new(HanaMediaAccessStore::new(pool)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut edge = match CapEdge::new(edge_config, blob_store, proxy) {
         Ok(edge) => edge,
         Err(err) => {
@@ -268,6 +286,10 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if let Some(ma_store) = media_access_store {
+        edge = edge.with_media_access_store(ma_store);
+    }
 
     if let Some(backend) = redis_backend {
         edge = edge.with_distributed_rate_limiter(backend);

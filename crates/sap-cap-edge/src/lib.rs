@@ -30,6 +30,7 @@ pub mod coherence;
 pub mod config;
 pub mod edge;
 pub mod error;
+pub mod media_access;
 pub mod proxy;
 pub mod rate_limit;
 pub mod supervisor;
@@ -52,6 +53,13 @@ pub use edge::{
     if_none_match_matches,
 };
 pub use error::{CapEdgeError, Result};
+pub use media_access::{
+    DEFAULT_MEDIA_ACCESS_CACHE_MAX_ENTRIES, DEFAULT_MEDIA_ACCESS_CACHE_TTL_SECS,
+    DEFAULT_MEDIA_ACCESS_PATH, HanaMediaAccessStore, ImageMetaRow, InMemoryMediaAccessStore,
+    MediaAccessConfig, MediaAccessDecision, MediaAccessFacts, MediaAccessFuture,
+    MediaAccessResponseBody, MediaAccessStore, ParsedMediaUrl, RepoCatalogRow, TutorialMetaRow,
+    evaluate_public_media_access, parse_media_url,
+};
 pub use proxy::CapUpstreamProxy;
 pub use rate_limit::{
     DEFAULT_REDIS_RATE_LIMIT_TIMEOUT, DistributedRateLimitBackend, DistributedWindowStatus,

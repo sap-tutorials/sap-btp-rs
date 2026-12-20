@@ -132,6 +132,8 @@ struct ImgCdnTomlConfig {
     pub private_channel_redirects: Option<HashMap<String, String>>,
     /// Forward caller `Cookie` and `Authorization` headers to the authorization endpoint.
     pub forward_auth_headers_to_authorize: Option<bool>,
+    /// Optional per-request HTTP timeout in milliseconds for `authorize_destination` calls (default `15000`).
+    pub authorize_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -282,6 +284,11 @@ fn resolve_img_cdn_config(
         }
         if let Some(forward) = toml_img.forward_auth_headers_to_authorize {
             img_cfg.forward_auth_headers_to_authorize = forward;
+        }
+        if let Some(timeout_ms) = toml_img.authorize_timeout_ms
+            && timeout_ms > 0
+        {
+            img_cfg.authorize_timeout = Duration::from_millis(timeout_ms);
         }
 
         let dest_name = toml_img

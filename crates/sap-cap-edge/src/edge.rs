@@ -23,6 +23,10 @@ use tokio::sync::Semaphore;
 use crate::blob_store::{BlobLookup, BlobStore, StoredBlob};
 use crate::config::{BlobRouteConfig, CapEdgeConfig};
 use crate::error::{CapEdgeError, Result};
+use crate::media_access::{
+    DEFAULT_MEDIA_ACCESS_CACHE_MAX_ENTRIES, DEFAULT_MEDIA_ACCESS_CACHE_TTL_SECS, MediaAccessConfig,
+    MediaAccessDecision, MediaAccessStore, evaluate_public_media_access, parse_media_url,
+};
 use crate::proxy::CapUpstreamProxy;
 use crate::rate_limit::{
     DistributedRateLimitBackend, EdgeRateLimiter, RateLimitDecision, too_many_requests_response,
@@ -94,6 +98,8 @@ struct CapEdgeInner {
     routes_by_specificity: Vec<(usize, BlobRouteConfig)>,
     blob_store: Option<Arc<dyn BlobStore>>,
     cache: Cache<CacheKey, StoredBlob>,
+    media_access_store: Option<Arc<dyn MediaAccessStore>>,
+    media_access_cache: Cache<(u64, String), MediaAccessDecision>,
     generation: Arc<AtomicU64>,
     db_semaphore: Arc<Semaphore>,
     rate_limiter: EdgeRateLimiter,
@@ -143,6 +149,21 @@ impl CapEdge {
             .time_to_live(Duration::from_secs(config.cache_ttl_secs))
             .build();
 
+        let ma_ttl = config
+            .media_access
+            .as_ref()
+            .map_or(DEFAULT_MEDIA_ACCESS_CACHE_TTL_SECS, |c| c.cache_ttl_secs);
+        let ma_max = config
+            .media_access
+            .as_ref()
+            .map_or(DEFAULT_MEDIA_ACCESS_CACHE_MAX_ENTRIES, |c| {
+                c.cache_max_entries
+            });
+        let media_access_cache = Cache::builder()
+            .max_capacity(ma_max)
+            .time_to_live(Duration::from_secs(ma_ttl))
+            .build();
+
         let db_semaphore = Arc::new(Semaphore::new(config.max_concurrent_db_reads));
 
         Ok(Self {
@@ -151,6 +172,8 @@ impl CapEdge {
                 routes_by_specificity,
                 blob_store,
                 cache,
+                media_access_store: None,
+                media_access_cache,
                 generation: Arc::new(AtomicU64::new(1)),
                 db_semaphore,
                 rate_limiter,
@@ -190,11 +213,34 @@ impl CapEdge {
                 routes_by_specificity: self.inner.routes_by_specificity.clone(),
                 blob_store: self.inner.blob_store.clone(),
                 cache: self.inner.cache.clone(),
+                media_access_store: self.inner.media_access_store.clone(),
+                media_access_cache: self.inner.media_access_cache.clone(),
                 generation: Arc::clone(&self.inner.generation),
                 db_semaphore: Arc::clone(&self.inner.db_semaphore),
                 rate_limiter: self.inner.rate_limiter.clone(),
                 proxy: self.inner.proxy.clone(),
                 invalidate_token,
+            }),
+        }
+    }
+
+    /// Return a [`CapEdge`] sharing cache/generation state with a [`MediaAccessStore`]
+    /// attached for native `/content/media-access` public authorization.
+    #[must_use]
+    pub fn with_media_access_store(self, store: Arc<dyn MediaAccessStore>) -> Self {
+        Self {
+            inner: Arc::new(CapEdgeInner {
+                config: self.inner.config.clone(),
+                routes_by_specificity: self.inner.routes_by_specificity.clone(),
+                blob_store: self.inner.blob_store.clone(),
+                cache: self.inner.cache.clone(),
+                media_access_store: Some(store),
+                media_access_cache: self.inner.media_access_cache.clone(),
+                generation: Arc::clone(&self.inner.generation),
+                db_semaphore: Arc::clone(&self.inner.db_semaphore),
+                rate_limiter: self.inner.rate_limiter.clone(),
+                proxy: self.inner.proxy.clone(),
+                invalidate_token: self.inner.invalidate_token.clone(),
             }),
         }
     }
@@ -212,6 +258,8 @@ impl CapEdge {
                 routes_by_specificity: self.inner.routes_by_specificity.clone(),
                 blob_store: self.inner.blob_store.clone(),
                 cache: self.inner.cache.clone(),
+                media_access_store: self.inner.media_access_store.clone(),
+                media_access_cache: self.inner.media_access_cache.clone(),
                 generation: Arc::clone(&self.inner.generation),
                 db_semaphore: Arc::clone(&self.inner.db_semaphore),
                 rate_limiter: self.inner.rate_limiter.with_distributed_backend(backend),
@@ -228,12 +276,14 @@ impl CapEdge {
             .with_state(self.clone())
     }
 
-    /// Atomically increment the coherence generation counter and invalidate all cached BLOBs.
+    /// Atomically increment the coherence generation counter and invalidate all cached BLOBs
+    /// and media-access decisions.
     ///
     /// Call this after a full content publish / version cutover to force immediate refresh.
     pub fn bump_generation(&self) -> u64 {
         let next = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.inner.cache.invalidate_all();
+        self.inner.media_access_cache.invalidate_all();
         tracing::info!(generation = next, "bumped CAP edge BLOB cache generation");
         next
     }
@@ -298,6 +348,79 @@ impl CapEdge {
     #[must_use]
     pub fn proxy(&self) -> &CapUpstreamProxy {
         &self.inner.proxy
+    }
+
+    /// Serve native `/content/media-access?u=<url>` directly from HANA + coherence-invalidated `moka` cache.
+    async fn serve_media_access(
+        &self,
+        req: Request,
+        peer_ip: Option<IpAddr>,
+        ma_cfg: MediaAccessConfig,
+        store: Arc<dyn MediaAccessStore>,
+    ) -> Response {
+        let raw_u = req.uri().query().and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "u")
+                .map(|(_, v)| v.into_owned())
+        });
+
+        let Some(raw_u) = raw_u else {
+            return build_media_access_response(
+                &MediaAccessDecision::not_found(),
+                SOURCE_EDGE_CACHE,
+            );
+        };
+
+        let Some(parsed) = parse_media_url(&raw_u) else {
+            return build_media_access_response(
+                &MediaAccessDecision::not_found(),
+                SOURCE_EDGE_CACHE,
+            );
+        };
+
+        // QA contribution repos require no DB lookup at all.
+        if parsed.qa {
+            return build_media_access_response(
+                &MediaAccessDecision::private_redirect("qa"),
+                SOURCE_EDGE_CACHE,
+            );
+        }
+
+        let generation = self.generation();
+        let cache_key = (generation, raw_u.clone());
+        if let Some(cached) = self.inner.media_access_cache.get(&cache_key).await {
+            return build_media_access_response(&cached, SOURCE_EDGE_CACHE);
+        }
+
+        let sem = Arc::clone(&self.inner.db_semaphore);
+        let fetch_u = raw_u.clone();
+        let fetch_parsed = parsed.clone();
+        let fetch_cfg = ma_cfg.clone();
+
+        let res = self
+            .inner
+            .media_access_cache
+            .try_get_with(cache_key, async move {
+                let _permit = sem
+                    .try_acquire_owned()
+                    .map_err(|_| FetchFailure::LoadShed)?;
+                match store.fetch_facts(&fetch_cfg, &fetch_u, &fetch_parsed).await {
+                    Ok(facts) => Ok(evaluate_public_media_access(&fetch_parsed, &facts)),
+                    Err(err) => Err(FetchFailure::Backend(err.to_string())),
+                }
+            })
+            .await;
+
+        match res {
+            Ok(decision) => build_media_access_response(&decision, "rust-edge-db"),
+            Err(err) => {
+                tracing::warn!(
+                    error = ?err,
+                    "native media-access lookup failed; falling through to CAP upstream"
+                );
+                self.inner.proxy.forward(req, peer_ip).await
+            }
+        }
     }
 
     /// Return a snapshot of current cache, coherence generation, and load-shedding metrics.
@@ -641,6 +764,22 @@ async fn handle_edge_request(State(edge): State<CapEdge>, req: Request) -> Respo
         return too_many_requests_response(retry_after_secs);
     }
 
+    // Step 1.5: Native Rust `/content/media-access` public media authorization fast-path.
+    if *req.method() == Method::GET
+        && let Some(ma_cfg) = edge
+            .inner
+            .config
+            .media_access
+            .as_ref()
+            .filter(|c| c.enabled)
+        && let Some(store) = edge.inner.media_access_store.clone()
+        && req.uri().path().trim_end_matches('/') == ma_cfg.normalized_path()
+    {
+        return edge
+            .serve_media_access(req, peer_ip, ma_cfg.clone(), store)
+            .await;
+    }
+
     // Step 2: Zero-gunzip BLOB fast-path for GET/HEAD requests matching a configured BlobRouteConfig.
     if matches!(*req.method(), Method::GET | Method::HEAD)
         && let Some(store) = edge.inner.blob_store.clone()
@@ -653,6 +792,25 @@ async fn handle_edge_request(State(edge): State<CapEdge>, req: Request) -> Respo
 
     // Step 3: Transparent streaming reverse proxy to CAP `cds-serve`.
     edge.inner.proxy.forward(req, peer_ip).await
+}
+
+fn build_media_access_response(
+    decision: &MediaAccessDecision,
+    source_header: &'static str,
+) -> Response {
+    let payload =
+        serde_json::to_vec(&decision.body).unwrap_or_else(|_| b"{\"allowed\":false}".to_vec());
+    let mut builder = Response::builder()
+        .status(decision.status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(HEADER_CONTENT_SOURCE, source_header);
+    if let Ok(len_hdr) = HeaderValue::from_str(&payload.len().to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, len_hdr);
+    }
+    builder.body(Body::from(payload)).unwrap_or_else(|_| {
+        json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
+    })
 }
 
 fn resolve_invalidate_token(config: &CapEdgeConfig) -> Option<SecretString> {
@@ -1056,6 +1214,7 @@ mod tests {
             load_shed_retry_after_secs: 5,
             rate_limits: Vec::new(),
             coherence: CoherenceConfig::default(),
+            media_access: None,
         }
     }
 
@@ -1894,6 +2053,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_media_access_caches_invalidates_and_fails_open() {
+        use crate::media_access::{
+            ImageMetaRow, InMemoryMediaAccessStore, RepoCatalogRow, TutorialMetaRow,
+        };
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(r#"{"allowed":true,"cacheable":false,"from":"cap-fallback"}"#),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        let mut cfg = base_config();
+        cfg.media_access = Some(MediaAccessConfig {
+            enabled: true,
+            path: "/content/media-access".into(),
+            images_table: "COM_SAP_DEVELOPERS_IMS_TUTORIALIMAGES".into(),
+            tutorials_table: "COM_SAP_DEVELOPERS_IMS_TUTORIALS".into(),
+            repo_catalog_table: "COM_SAP_DEVELOPERS_IMS_REPOCATALOG".into(),
+            cache_ttl_secs: 30,
+            cache_max_entries: 1024,
+        });
+
+        let img_url = "https://raw.githubusercontent.com/sap-tutorials/abap-core-development/main/tutorials/my-tut/01.png";
+        let ma_store = Arc::new(InMemoryMediaAccessStore::new());
+        ma_store.insert_image(
+            img_url,
+            ImageMetaRow {
+                exists: true,
+                slug: Some("my-tut".into()),
+                channel: Some("prod".into()),
+            },
+        );
+        ma_store.insert_tutorial(
+            "my-tut",
+            TutorialMetaRow {
+                status: Some("ACTIVE".into()),
+                visibility: Some("LISTED".into()),
+            },
+        );
+        ma_store.insert_catalog(
+            "my-tut",
+            RepoCatalogRow {
+                owner: Some("sap-tutorials".into()),
+                repo: Some("abap-core-development".into()),
+                branch: Some("main".into()),
+            },
+        );
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_upstream_only(cfg, proxy)
+            .unwrap()
+            .with_media_access_store(Arc::clone(&ma_store) as Arc<dyn MediaAccessStore>);
+        let app = edge.router();
+
+        let enc: String = url::form_urlencoded::byte_serialize(img_url.as_bytes()).collect();
+        let uri = format!("/content/media-access?u={enc}");
+
+        // 1. Cold DB lookup -> 200 rust-edge-db, Cache-Control: no-store
+        let r1 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(
+            r1.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            "rust-edge-db"
+        );
+        let b1: serde_json::Value =
+            serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b1["allowed"], true);
+        assert_eq!(b1["cacheable"], true);
+        assert_eq!(b1["mayPersist"], false);
+
+        // 2. Warm lookup -> 200 rust-edge-cache
+        let r2 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(
+            r2.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            SOURCE_EDGE_CACHE
+        );
+
+        // 3. Flip visibility to ROLE_GATED + bump_generation -> immediately 403 prerelease
+        ma_store.insert_tutorial(
+            "my-tut",
+            TutorialMetaRow {
+                status: Some("ACTIVE".into()),
+                visibility: Some("ROLE_GATED".into()),
+            },
+        );
+        edge.bump_generation();
+        let r3 = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::FORBIDDEN);
+        let b3: serde_json::Value =
+            serde_json::from_slice(&r3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b3["allowed"], false);
+        assert_eq!(b3["privateChannel"], "prerelease");
+
+        // 4. QA -Contribution URL -> 403 qa (no DB lookup)
+        let qa_url = "https://raw.githubusercontent.com/sap-tutorials/abap-Contribution/main/tutorials/my-tut/01.png";
+        let qa_enc: String = url::form_urlencoded::byte_serialize(qa_url.as_bytes()).collect();
+        let r4 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/content/media-access?u={qa_enc}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::FORBIDDEN);
+        let b4: serde_json::Value =
+            serde_json::from_slice(&r4.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b4["privateChannel"], "qa");
+
+        // 5. Invalid URL -> 404
+        let r5 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/media-access?u=https%3A%2F%2Fevil.example.com%2Fx.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r5.status(), StatusCode::NOT_FOUND);
+
+        // 6. DB error -> fail-open passthrough to CAP upstream (wiremock expects exactly 1 hit)
+        ma_store.set_error(Some("transient hana error".into()));
+        edge.bump_generation();
+        let r6 = app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r6.status(), StatusCode::OK);
+        let b6: serde_json::Value =
+            serde_json::from_slice(&r6.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b6["from"], "cap-fallback");
+    }
+
+    #[tokio::test]
     async fn passthrough_suffixes_accept_negotiation_inactive_status_and_templated_headers() {
         let upstream = MockServer::start().await;
         Mock::given(method("GET"))
@@ -2175,6 +2492,7 @@ mod tests {
             load_shed_retry_after_secs: 5,
             rate_limits: Vec::new(),
             coherence: CoherenceConfig::default(),
+            media_access: None,
         };
 
         let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();

@@ -26,8 +26,8 @@ pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// Default per-request upstream HTTP timeout (12 seconds).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// Default timeout for pre-cache media authorization calls (5 seconds).
-pub const DEFAULT_AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default timeout for pre-cache media authorization calls (15 seconds, matching Node `IMG_CDN_TIMEOUT_MS`).
+pub const DEFAULT_AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default retry count for transient `429` / `5xx` upstream responses.
 pub const DEFAULT_MAX_RETRIES: usize = 2;

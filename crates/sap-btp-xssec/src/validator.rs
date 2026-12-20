@@ -397,6 +397,7 @@ impl JwtValidator {
         Ok(AuthenticatedPrincipal {
             provider: AuthProvider::Xsuaa,
             subject: claims.sub,
+            user_uuid: claims.user_uuid,
             user_name: claims.user_name.or(claims.preferred_username),
             email: claims.email,
             given_name: claims.given_name.or(claims.first_name),
@@ -468,6 +469,7 @@ impl JwtValidator {
         Ok(AuthenticatedPrincipal {
             provider: AuthProvider::Ias,
             subject: claims.sub,
+            user_uuid: claims.user_uuid.or(claims.scim_id),
             user_name: claims.user_name.or(claims.preferred_username),
             email: claims.email,
             given_name: claims.given_name.or(claims.first_name),
@@ -563,6 +565,10 @@ struct JwtClaims {
     cid: Option<String>,
     #[serde(default)]
     azp: Option<String>,
+    #[serde(default)]
+    user_uuid: Option<String>,
+    #[serde(default)]
+    scim_id: Option<String>,
     #[serde(default)]
     user_name: Option<String>,
     #[serde(default)]

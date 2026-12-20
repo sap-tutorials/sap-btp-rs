@@ -35,6 +35,10 @@ pub struct AuthenticatedPrincipal {
     pub provider: AuthProvider,
     /// Subject identifier (`sub` claim).
     pub subject: String,
+    /// User UUID / SAP ID (`user_uuid` claim in XSUAA, where `sap.default` tokens carry
+    /// the canonical SAP ID such as `I809764`, or `user_uuid`/`scim_id` in IAS).
+    #[serde(default)]
+    pub user_uuid: Option<String>,
     /// Username (`user_name` for XSUAA or `preferred_username` for IAS).
     pub user_name: Option<String>,
     /// Email address (`email` claim).

@@ -167,6 +167,7 @@ mod tests {
                 "iss": iss,
                 "aud": ["tutorials!t1"],
                 "cid": "sb-tutorials!t1",
+                "user_uuid": "I809764",
                 "user_name": "jdoe",
                 "email": "jane.doe@sap.com",
                 "given_name": "Jane",
@@ -186,6 +187,7 @@ mod tests {
         let principal = validator.validate(&token).await.unwrap();
         assert_eq!(principal.provider, AuthProvider::Xsuaa);
         assert_eq!(principal.subject, "user-42");
+        assert_eq!(principal.user_uuid.as_deref(), Some("I809764"));
         assert_eq!(principal.user_name.as_deref(), Some("jdoe"));
         assert_eq!(principal.email.as_deref(), Some("jane.doe@sap.com"));
         assert_eq!(principal.given_name.as_deref(), Some("Jane"));

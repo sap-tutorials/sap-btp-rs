@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blob_store::{validate_sql_identifier, validate_table_identifier};
 use crate::error::{CapEdgeError, Result};
+use crate::media_access::MediaAccessConfig;
 
 /// Default off-heap BLOB cache capacity (64 MiB).
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -73,6 +74,10 @@ pub struct CapEdgeConfig {
     /// Cross-instance cache-generation coherence (HANA poller + `POST /_edge/invalidate` webhook).
     #[serde(default)]
     pub coherence: CoherenceConfig,
+
+    /// Optional native Rust `/content/media-access` public media authorization fast-path.
+    #[serde(default)]
+    pub media_access: Option<MediaAccessConfig>,
 }
 
 impl Default for CapEdgeConfig {
@@ -85,6 +90,7 @@ impl Default for CapEdgeConfig {
             load_shed_retry_after_secs: DEFAULT_LOAD_SHED_RETRY_AFTER_SECS,
             rate_limits: Vec::new(),
             coherence: CoherenceConfig::default(),
+            media_access: None,
         }
     }
 }
@@ -120,6 +126,10 @@ impl CapEdgeConfig {
         }
 
         self.coherence.validate()?;
+
+        if let Some(ma) = &self.media_access {
+            ma.validate()?;
+        }
 
         Ok(())
     }

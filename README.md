@@ -71,6 +71,20 @@ Tier 2:  sap-btp-xssec · sap-btp-destination · sap-btp-connectivity · sap-btp
 
 ## Quick Start
 
+### Hands-On Tutorials
+
+The [`tutorials/`](tutorials/) directory contains developers.sap.com v2 tutorial sources with knowledge checks:
+
+| Tutorial | Outcome |
+| --- | --- |
+| [Resolve SAP BTP Service Bindings in Rust](tutorials/btp-rust-service-bindings/btp-rust-service-bindings.md) | Discover local/runtime bindings, select instances, and protect secret values |
+| [Deploy a Rust Service-Binding Canary on SAP BTP](tutorials/btp-rust-cf-canary/btp-rust-cf-canary.md) | Check health and optional probes, then deploy an unrouted standalone CF binary |
+| [Wrap an SAP Application Router with a Rust Accelerator](tutorials/btp-rust-approuter/btp-rust-approuter.md) | Serve anonymous static assets, optimize public images, and verify Node.js bypass |
+| [Add a Rust Rate-Limiting Edge to a CAP Node.js Application](tutorials/btp-rust-cap-edge/btp-rust-cap-edge.md) | Verify CAP proxying, per-IP rate limits, and direct-CAP bypass without HANA |
+| [Validate Memory Text and Read-Only Queries with Rust Guardrails](tutorials/btp-rust-guardrails/btp-rust-guardrails.md) | Test memory, SQL, and SPARQL verdicts without executing queries |
+
+Start with service bindings and the canary; the Application Router, CAP edge, and guardrail tutorials can then be followed independently. Local exercises use source dependencies/binary overrides, so they do not require published npm platform packages. See [authoring and publication notes](tutorials/README.md).
+
 ### Prerequisites
 
 - Rust **1.88+** (Edition 2024)

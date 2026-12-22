@@ -73,17 +73,17 @@ Tier 2:  sap-btp-xssec · sap-btp-destination · sap-btp-connectivity · sap-btp
 
 ### Hands-On Tutorials
 
-The [`tutorials/`](tutorials/) directory contains developers.sap.com v2 tutorial sources with knowledge checks:
+The [sap-tutorials/Tutorials](https://github.com/sap-tutorials/Tutorials) repository holds the developers.sap.com v2 tutorial sources and knowledge checks for this project:
 
 | Tutorial | Outcome |
 | --- | --- |
-| [Resolve SAP BTP Service Bindings in Rust](tutorials/btp-rust-service-bindings/btp-rust-service-bindings.md) | Discover local/runtime bindings, select instances, and protect secret values |
-| [Deploy a Rust Service-Binding Canary on SAP BTP](tutorials/btp-rust-cf-canary/btp-rust-cf-canary.md) | Check health and optional probes, then deploy an unrouted standalone CF binary |
-| [Wrap an SAP Application Router with a Rust Accelerator](tutorials/btp-rust-approuter/btp-rust-approuter.md) | Serve anonymous static assets, optimize public images, and verify Node.js bypass |
-| [Add a Rust Rate-Limiting Edge to a CAP Node.js Application](tutorials/btp-rust-cap-edge/btp-rust-cap-edge.md) | Verify CAP proxying, per-IP rate limits, and direct-CAP bypass without HANA |
-| [Validate Memory Text and Read-Only Queries with Rust Guardrails](tutorials/btp-rust-guardrails/btp-rust-guardrails.md) | Test memory, SQL, and SPARQL verdicts without executing queries |
+| [Resolve SAP BTP Service Bindings in Rust](https://github.com/sap-tutorials/Tutorials/blob/main/tutorials/btp-rust-service-bindings/btp-rust-service-bindings.md) | Discover local/runtime bindings, select instances, and protect secret values |
+| [Deploy a Rust Service-Binding Canary on SAP BTP](https://github.com/sap-tutorials/Tutorials/blob/main/tutorials/btp-rust-cf-canary/btp-rust-cf-canary.md) | Check health and optional probes, then deploy an unrouted standalone CF binary |
+| [Wrap an SAP Application Router with a Rust Accelerator](https://github.com/sap-tutorials/Tutorials/blob/main/tutorials/btp-rust-approuter/btp-rust-approuter.md) | Serve anonymous static assets, optimize public images, and verify Node.js bypass |
+| [Add a Rust Rate-Limiting Edge to a CAP Node.js Application](https://github.com/sap-tutorials/Tutorials/blob/main/tutorials/btp-rust-cap-edge/btp-rust-cap-edge.md) | Verify CAP proxying, per-IP rate limits, and direct-CAP bypass without HANA |
+| [Validate Memory Text and Read-Only Queries with Rust Guardrails](https://github.com/sap-tutorials/Tutorials/blob/main/tutorials/btp-rust-guardrails/btp-rust-guardrails.md) | Test memory, SQL, and SPARQL verdicts without executing queries |
 
-Start with service bindings and the canary; the Application Router, CAP edge, and guardrail tutorials can then be followed independently. Local exercises use source dependencies/binary overrides, so they do not require published npm platform packages. See [authoring and publication notes](tutorials/README.md).
+Start with service bindings and the canary; the Application Router, CAP edge, and guardrail tutorials can then be followed independently. Local exercises use source dependencies/binary overrides, so they do not require published npm platform packages. Tutorial QA previews and production publication are managed by the Tutorials repository, not this SDK repository.
 
 ### Prerequisites
 

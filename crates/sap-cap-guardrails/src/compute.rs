@@ -1118,6 +1118,8 @@ impl<'de> DeserializeSeed<'de> for SparqlTermValueSeed {
     }
 }
 
+const RDFS_LABEL_IRI: &str = "http://www.w3.org/2000/01/rdf-schema#label";
+
 struct ExploreParseState<'a> {
     iri_prefix: &'a str,
     iri_segments: &'a [ExploreIriSegment],
@@ -1126,10 +1128,29 @@ struct ExploreParseState<'a> {
     edges: Vec<ExploreGraphEdge>,
     pred_id_by_str: HashMap<String, u32>,
     seen_edges: HashSet<(u32, u32, u32)>,
+    /// Flat label triples (`kg:name` = 3, `kg:title` = 2, `rdfs:label` = 1) keyed by
+    /// canonical node ID (`"<short>:<slug>"`). Applied after streaming finishes so
+    /// label triples may arrive before or after edges without emitting orphan nodes.
+    flat_labels_by_id: HashMap<String, (u8, String)>,
     dropped_bindings: u32,
 }
 
 impl<'a> ExploreParseState<'a> {
+    fn label_predicate_priority(&self, p: &str) -> u8 {
+        if let Some(local) = p.strip_prefix(self.iri_prefix) {
+            if local == "name" {
+                return 3;
+            }
+            if local == "title" {
+                return 2;
+            }
+        }
+        if p == RDFS_LABEL_IRI {
+            return 1;
+        }
+        0
+    }
+
     fn parse_entity_iri<'b>(&self, iri: &'b str) -> Option<(&'a ExploreIriSegment, &'b str)> {
         let tail = iri.strip_prefix(self.iri_prefix)?;
         for seg in self.iri_segments {
@@ -1192,6 +1213,34 @@ impl<'a> ExploreParseState<'a> {
         s_label: Option<&str>,
         o_label: Option<&str>,
     ) {
+        // Flat label triple (`?s kg:name|kg:title|rdfs:label ?o`): record label without
+        // creating an orphan node or counting as a dropped entity-to-entity binding.
+        let label_prio = self.label_predicate_priority(p);
+        if label_prio > 0 {
+            if !o.is_empty()
+                && let Some((s_seg, s_slug)) = self.parse_entity_iri(s)
+            {
+                let mut id = String::with_capacity(s_seg.short_prefix.len() + 1 + s_slug.len());
+                id.push_str(&s_seg.short_prefix);
+                id.push(':');
+                id.push_str(s_slug);
+                match self.flat_labels_by_id.get_mut(&id) {
+                    Some((existing_prio, existing_lbl)) => {
+                        if label_prio > *existing_prio {
+                            *existing_prio = label_prio;
+                            existing_lbl.clear();
+                            existing_lbl.push_str(o);
+                        }
+                    }
+                    None => {
+                        self.flat_labels_by_id
+                            .insert(id, (label_prio, o.to_owned()));
+                    }
+                }
+            }
+            return;
+        }
+
         let Some((s_seg, s_slug)) = self.parse_entity_iri(s) else {
             if !s.is_empty() || !o.is_empty() {
                 self.dropped_bindings = self.dropped_bindings.saturating_add(1);
@@ -1569,6 +1618,7 @@ pub fn parse_sparql_explore_graph(
         edges: Vec::new(),
         pred_id_by_str: HashMap::new(),
         seen_edges: HashSet::new(),
+        flat_labels_by_id: HashMap::new(),
         dropped_bindings: 0,
     };
 
@@ -1576,6 +1626,19 @@ pub fn parse_sparql_explore_graph(
     let seed = RootSparqlSeed { state: &mut state };
     if seed.deserialize(&mut de).is_err() || de.end().is_err() {
         return ExploreGraphOutput::default();
+    }
+
+    // Apply flat label triples (kg:name > kg:title > rdfs:label) to edge-participating
+    // nodes whose label still equals their raw slug.
+    if !state.flat_labels_by_id.is_empty() {
+        for node in &mut state.nodes {
+            if node.label == node.slug
+                && let Some((_, lbl)) = state.flat_labels_by_id.get(&node.id)
+                && !lbl.is_empty()
+            {
+                node.label.clone_from(lbl);
+            }
+        }
     }
 
     ExploreGraphOutput {
@@ -2179,5 +2242,60 @@ mod tests {
         );
         assert_eq!(out.nodes[0].label, "L1");
         assert_eq!(out.nodes[1].label, "O2");
+    }
+
+    #[test]
+    fn parse_sparql_explore_graph_applies_flat_label_triples_with_priority_and_no_orphans() {
+        let json = r#"{
+          "results": {
+            "bindings": [
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/concept/c1" },
+                "p": { "type": "uri", "value": "http://www.w3.org/2000/01/rdf-schema#label" },
+                "o": { "type": "literal", "value": "Low Priority Label" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/orphan" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/title" },
+                "o": { "type": "literal", "value": "Should Not Appear Without Edge" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/t1" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/teaches" },
+                "o": { "type": "uri", "value": "https://developers.sap.com/kg/concept/c1" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/concept/c1" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/name" },
+                "o": { "type": "literal", "value": "Authoritative Concept Name" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/t1" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/title" },
+                "o": { "type": "literal", "value": "Tutorial One Title" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/t1" },
+                "p": { "type": "uri", "value": "http://www.w3.org/2000/01/rdf-schema#label" },
+                "o": { "type": "literal", "value": "Lower Priority Tutorial Label" }
+              }
+            ]
+          }
+        }"#;
+
+        let out = parse_sparql_explore_graph(
+            json,
+            "https://developers.sap.com/kg/",
+            &sample_iri_segments(),
+        );
+
+        assert_eq!(out.dropped_bindings, 0);
+        assert_eq!(out.edges.len(), 1);
+        assert_eq!(out.nodes.len(), 2);
+        let by_id: HashMap<&str, &ExploreGraphNode> =
+            out.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        assert!(!by_id.contains_key("t:orphan"));
+        assert_eq!(by_id["c:c1"].label, "Authoritative Concept Name");
+        assert_eq!(by_id["t:t1"].label, "Tutorial One Title");
     }
 }

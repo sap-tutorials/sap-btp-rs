@@ -181,6 +181,36 @@ impl HanaBlobStore {
         }
         let escaped_key = key.replace('\'', "''");
 
+        let manifest_join = match order_by_column {
+            Some(col) => match route.effective_fallback_manifest_table(table) {
+                Some(manifest_table) => {
+                    let q_order = quote_sql_identifier("fallback_version_column", col)?;
+                    let q_manifest =
+                        quote_table_identifier("fallback_manifest_table", &manifest_table)?;
+                    let q_m_ver = quote_sql_identifier(
+                        "fallback_manifest_version_column",
+                        &route.fallback_manifest_version_column,
+                    )?;
+                    let q_m_status = quote_sql_identifier(
+                        "fallback_manifest_status_column",
+                        &route.fallback_manifest_status_column,
+                    )?;
+                    if route.fallback_manifest_active_value.contains('\0') {
+                        return Err(CapEdgeError::InvalidSqlIdentifier {
+                            kind: "fallback_manifest_active_value",
+                            value: route.fallback_manifest_active_value.clone(),
+                        });
+                    }
+                    let escaped_active = route.fallback_manifest_active_value.replace('\'', "''");
+                    Some(format!(
+                        " INNER JOIN {q_manifest} AS m ON m.{q_m_ver} = c.{q_order} AND m.{q_m_status} = '{escaped_active}'"
+                    ))
+                }
+                None => None,
+            },
+            None => None,
+        };
+
         if let Some(vis_table) = &route.visibility_table {
             let q_vis_table = quote_table_identifier("visibility_table", vis_table)?;
             let q_vis_key =
@@ -200,10 +230,26 @@ impl HanaBlobStore {
                 }
                 None => String::new(),
             };
+            let m_join = manifest_join.as_deref().unwrap_or("");
             return Ok(format!(
                 "SELECT TOP 1 c.{q_hash}, c.{q_mime}, c.{q_blob}, v.{q_vis_col}{status_select} \
-                 FROM {q_table} AS c \
+                 FROM {q_table} AS c{m_join} \
                  LEFT JOIN {q_vis_table} AS v ON v.{q_vis_key} = c.{q_key} \
+                 WHERE c.{q_key} = '{escaped_key}'{order_clause}"
+            ));
+        }
+
+        if let Some(m_join) = manifest_join {
+            let order_clause = match order_by_column {
+                Some(col) => {
+                    let q_order = quote_sql_identifier("fallback_version_column", col)?;
+                    format!(" ORDER BY c.{q_order} DESC")
+                }
+                None => String::new(),
+            };
+            return Ok(format!(
+                "SELECT TOP 1 c.{q_hash}, c.{q_mime}, c.{q_blob} \
+                 FROM {q_table} AS c{m_join} \
                  WHERE c.{q_key} = '{escaped_key}'{order_clause}"
             ));
         }
@@ -429,9 +475,13 @@ struct InMemoryEntry {
 /// Thread-safe in-memory [`BlobStore`] keyed by `(table, key)`.
 ///
 /// Ideal for deterministic offline unit tests, local previews, and benchmarks without SAP HANA.
+type VersionedEntryMap = HashMap<(String, String), Vec<(i64, InMemoryEntry)>>;
+
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryBlobStore {
     entries: Arc<RwLock<HashMap<(String, String), InMemoryEntry>>>,
+    versioned_entries: Arc<RwLock<VersionedEntryMap>>,
+    manifest_statuses: Arc<RwLock<HashMap<(String, i64), String>>>,
 }
 
 impl InMemoryBlobStore {
@@ -452,6 +502,54 @@ impl InMemoryBlobStore {
                     status: None,
                 },
             );
+        }
+    }
+
+    /// Insert a versioned [`StoredBlob`] into a snapshot `table` (such as `ContentFiles`) under `(key, version)`.
+    pub fn insert_versioned(
+        &self,
+        table: impl Into<String>,
+        key: impl Into<String>,
+        version: i64,
+        blob: StoredBlob,
+    ) {
+        self.insert_versioned_with_metadata(table, key, version, blob, None, None);
+    }
+
+    /// Insert a versioned [`StoredBlob`] into a snapshot `table` with optional visibility/status metadata.
+    pub fn insert_versioned_with_metadata(
+        &self,
+        table: impl Into<String>,
+        key: impl Into<String>,
+        version: i64,
+        blob: StoredBlob,
+        visibility: Option<String>,
+        status: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.versioned_entries.write() {
+            let list = guard.entry((table.into(), key.into())).or_default();
+            list.retain(|(v, _)| *v != version);
+            list.push((
+                version,
+                InMemoryEntry {
+                    blob,
+                    visibility,
+                    status,
+                },
+            ));
+        }
+    }
+
+    /// Seed a `ContentManifest` lifecycle status (`"ACTIVE"`, `"PUBLISHING"`, `"FAILED"`, `"SUPERSEDED"`)
+    /// for `(manifest_table, version)`.
+    pub fn set_manifest_status(
+        &self,
+        manifest_table: impl Into<String>,
+        version: i64,
+        status: impl Into<String>,
+    ) {
+        if let Ok(mut guard) = self.manifest_statuses.write() {
+            guard.insert((manifest_table.into(), version), status.into());
         }
     }
 
@@ -530,16 +628,52 @@ impl BlobStore for InMemoryBlobStore {
                 return Ok(BlobLookup::Hit(entry.blob.clone()));
             }
 
-            if let Some(fallback) = &route.fallback_table
-                && let Some(entry) = guard.get(&(fallback.clone(), key.to_string()))
-            {
-                if route.visibility_table.is_some()
-                    && (route.should_bypass_visibility(entry.visibility.as_deref())
-                        || route.should_bypass_status(entry.status.as_deref()))
-                {
-                    return Ok(BlobLookup::BypassToUpstream);
+            if let Some(fallback) = &route.fallback_table {
+                let ver_guard = self.versioned_entries.read().map_err(|_| {
+                    CapEdgeError::Database("in-memory versioned blob store lock poisoned".into())
+                })?;
+                if let Some(versions) = ver_guard.get(&(fallback.clone(), key.to_string())) {
+                    let manifest_guard = self.manifest_statuses.read().map_err(|_| {
+                        CapEdgeError::Database("in-memory manifest lock poisoned".into())
+                    })?;
+                    let required_manifest = route
+                        .fallback_version_column
+                        .as_ref()
+                        .and_then(|_| route.effective_fallback_manifest_table(fallback));
+
+                    let best = versions
+                        .iter()
+                        .filter(|(version, _)| match &required_manifest {
+                            Some(m_table) => manifest_guard
+                                .get(&(m_table.clone(), *version))
+                                .is_some_and(|st| {
+                                    st.eq_ignore_ascii_case(&route.fallback_manifest_active_value)
+                                }),
+                            None => true,
+                        })
+                        .max_by_key(|(version, _)| *version);
+
+                    let Some((_, entry)) = best else {
+                        return Ok(BlobLookup::Miss);
+                    };
+                    if route.visibility_table.is_some()
+                        && (route.should_bypass_visibility(entry.visibility.as_deref())
+                            || route.should_bypass_status(entry.status.as_deref()))
+                    {
+                        return Ok(BlobLookup::BypassToUpstream);
+                    }
+                    return Ok(BlobLookup::Hit(entry.blob.clone()));
                 }
-                return Ok(BlobLookup::Hit(entry.blob.clone()));
+
+                if let Some(entry) = guard.get(&(fallback.clone(), key.to_string())) {
+                    if route.visibility_table.is_some()
+                        && (route.should_bypass_visibility(entry.visibility.as_deref())
+                            || route.should_bypass_status(entry.status.as_deref()))
+                    {
+                        return Ok(BlobLookup::BypassToUpstream);
+                    }
+                    return Ok(BlobLookup::Hit(entry.blob.clone()));
+                }
             }
 
             Ok(BlobLookup::Miss)
@@ -622,8 +756,91 @@ mod tests {
             sql,
             "SELECT TOP 1 c.\"CONTENTHASH\", c.\"MIMETYPE\", c.\"CONTENT\", v.\"VISIBILITY\" \
              FROM \"COM_SAP_DEVELOPERS_IMS_CONTENTFILES\" AS c \
+             INNER JOIN \"COM_SAP_DEVELOPERS_IMS_CONTENTMANIFEST\" AS m ON m.\"VERSION\" = c.\"VERSION\" AND m.\"STATUS\" = 'ACTIVE' \
              LEFT JOIN \"COM_SAP_DEVELOPERS_IMS_TUTORIALS\" AS v ON v.\"SLUG\" = c.\"SLUG\" \
              WHERE c.\"SLUG\" = 'cap-intro' ORDER BY c.\"VERSION\" DESC"
+        );
+
+        // Non-visibility fallback routes (pages, concepts, topics) ALSO join ContentManifest!
+        let mut page_route =
+            BlobRouteConfig::new("/content/pages/", "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT");
+        page_route.fallback_table = Some("COM_SAP_DEVELOPERS_IMS_CONTENTFILES".to_string());
+        page_route.fallback_version_column = Some("VERSION".to_string());
+        let page_sql = HanaBlobStore::build_fetch_sql(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTFILES",
+            &page_route,
+            "page-index",
+            Some("VERSION"),
+        )
+        .unwrap();
+        assert_eq!(
+            page_sql,
+            "SELECT TOP 1 c.\"CONTENTHASH\", c.\"MIMETYPE\", c.\"CONTENT\" \
+             FROM \"COM_SAP_DEVELOPERS_IMS_CONTENTFILES\" AS c \
+             INNER JOIN \"COM_SAP_DEVELOPERS_IMS_CONTENTMANIFEST\" AS m ON m.\"VERSION\" = c.\"VERSION\" AND m.\"STATUS\" = 'ACTIVE' \
+             WHERE c.\"SLUG\" = 'page-index' ORDER BY c.\"VERSION\" DESC"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_never_serves_publishing_or_failed_manifest_versions() {
+        let store = InMemoryBlobStore::new();
+        let mut route = BlobRouteConfig::new(
+            "/content/tutorials/",
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+        );
+        route.fallback_table = Some("COM_SAP_DEVELOPERS_IMS_CONTENTFILES".to_string());
+        route.fallback_version_column = Some("VERSION".to_string());
+
+        // Existing slug: v1 ACTIVE, v2 PUBLISHING, v3 FAILED -> must serve v1!
+        store.set_manifest_status("COM_SAP_DEVELOPERS_IMS_CONTENTMANIFEST", 1, "ACTIVE");
+        store.set_manifest_status("COM_SAP_DEVELOPERS_IMS_CONTENTMANIFEST", 2, "PUBLISHING");
+        store.set_manifest_status("COM_SAP_DEVELOPERS_IMS_CONTENTMANIFEST", 3, "FAILED");
+
+        for (ver, body) in [
+            (1, b"v1-active".as_slice()),
+            (2, b"v2-staged"),
+            (3, b"v3-failed"),
+        ] {
+            store.insert_versioned(
+                "COM_SAP_DEVELOPERS_IMS_CONTENTFILES",
+                "existing-slug",
+                ver,
+                StoredBlob {
+                    bytes: Bytes::copy_from_slice(body),
+                    content_hash: format!("h{ver}"),
+                    mime_type: "text/html".into(),
+                    is_gzipped: false,
+                    source_label: "rust-edge-db",
+                },
+            );
+        }
+
+        // Brand-new slug without ContentCurrent row: ONLY exists in v2 PUBLISHING and v3 FAILED -> MUST MISS!
+        for (ver, body) in [(2, b"new-staged".as_slice()), (3, b"new-aborted")] {
+            store.insert_versioned(
+                "COM_SAP_DEVELOPERS_IMS_CONTENTFILES",
+                "brand-new-slug",
+                ver,
+                StoredBlob {
+                    bytes: Bytes::copy_from_slice(body),
+                    content_hash: format!("nh{ver}"),
+                    mime_type: "text/html".into(),
+                    is_gzipped: false,
+                    source_label: "rust-edge-db",
+                },
+            );
+        }
+
+        let BlobLookup::Hit(hit) = store.fetch(&route, "existing-slug").await.unwrap() else {
+            panic!("expected Hit from ACTIVE v1");
+        };
+        assert_eq!(hit.bytes, Bytes::from_static(b"v1-active"));
+
+        assert_eq!(
+            store.fetch(&route, "brand-new-slug").await.unwrap(),
+            BlobLookup::Miss,
+            "staged/failed new slug without ContentCurrent row must NEVER be served"
         );
     }
 

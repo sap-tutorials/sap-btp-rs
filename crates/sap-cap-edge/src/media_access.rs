@@ -31,6 +31,9 @@ pub const DEFAULT_MEDIA_ACCESS_CACHE_TTL_SECS: u64 = 30;
 /// Default maximum cached URL entries in the media-access `moka` cache.
 pub const DEFAULT_MEDIA_ACCESS_CACHE_MAX_ENTRIES: u64 = 16_384;
 
+/// Maximum public stored media payload size in bytes (25 MiB, matching `media-resource-budget.js`).
+pub const MAX_PUBLIC_MEDIA_BYTES: u64 = 25 * 1024 * 1024;
+
 /// Maximum accepted raw `u` query parameter length (matches `media-policy.cjs`).
 const MAX_MEDIA_URL_LEN: usize = 1024;
 
@@ -232,6 +235,7 @@ pub struct ImageMetaRow {
     pub exists: bool,
     pub slug: Option<String>,
     pub channel: Option<String>,
+    pub byte_size: Option<i64>,
 }
 
 /// Persisted `Tutorials` row subset returned by [`MediaAccessStore`].
@@ -296,6 +300,21 @@ impl MediaAccessDecision {
         }
     }
 
+    /// Reject oversized stored media (`413 {"allowed":false}`).
+    #[must_use]
+    pub fn payload_too_large() -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            body: MediaAccessResponseBody {
+                allowed: false,
+                private_channel: None,
+                fallback_channel: None,
+                may_persist: None,
+                cacheable: None,
+            },
+        }
+    }
+
     /// Reject private channel URL (`403 {"allowed":false,"privateChannel":...}`).
     #[must_use]
     pub fn private_redirect(channel: &str) -> Self {
@@ -310,6 +329,23 @@ impl MediaAccessDecision {
             },
         }
     }
+}
+
+fn matches_catalog(source: &ParsedMediaUrl, catalog: Option<&RepoCatalogRow>) -> bool {
+    let Some(cat) = catalog else {
+        return false;
+    };
+    let Some(cat_repo) = cat.repo.as_deref().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let cat_owner = cat
+        .owner
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sap-tutorials");
+    source.owner.eq_ignore_ascii_case(cat_owner)
+        && source.repo.eq_ignore_ascii_case(cat_repo)
+        && cat.branch.as_deref() == Some(source.git_ref.as_str())
 }
 
 /// Pure public media-access policy evaluator (100% parity with `packages/content/media-access.js`).
@@ -330,12 +366,7 @@ pub fn evaluate_public_media_access(
         return MediaAccessDecision::private_redirect("prerelease");
     }
 
-    let catalog_matches = facts.catalog.as_ref().is_some_and(|c| {
-        let owner = c.owner.as_deref().unwrap_or("sap-tutorials");
-        source.owner == owner
-            && c.repo.as_deref() == Some(source.repo.as_str())
-            && c.branch.as_deref() == Some(source.git_ref.as_str())
-    });
+    let catalog_matches = matches_catalog(source, facts.catalog.as_ref());
 
     let published = facts.tutorial.as_ref().is_some_and(|t| {
         t.status.as_deref() == Some("ACTIVE")
@@ -345,9 +376,24 @@ pub fn evaluate_public_media_access(
             )
     }) && catalog_matches;
 
+    // Fail closed (`404 {"allowed":false}`) unless the tutorial is ACTIVE + LISTED/UNLISTED
+    // and its RepoCatalog owner/repo/branch matches the requested raw GitHub URL.
+    if !published {
+        return MediaAccessDecision::not_found();
+    }
+
+    let oversized = facts.image.exists
+        && facts
+            .image
+            .byte_size
+            .and_then(|n| u64::try_from(n).ok())
+            .is_some_and(|bytes| bytes > MAX_PUBLIC_MEDIA_BYTES);
+    if oversized {
+        return MediaAccessDecision::payload_too_large();
+    }
+
     let stored = facts.image.exists
         && facts.image.channel.as_deref() == Some("prod")
-        && published
         && facts.image.slug.as_deref() == source.slug.as_deref()
         && source.slug.is_some();
 
@@ -363,8 +409,8 @@ pub fn evaluate_public_media_access(
             allowed: true,
             private_channel: None,
             fallback_channel: Some(fallback),
-            may_persist: Some(published && !facts.image.exists),
-            cacheable: Some(published && (!facts.image.exists || stored)),
+            may_persist: Some(!facts.image.exists),
+            cacheable: Some(!facts.image.exists || stored),
         },
     }
 }
@@ -403,7 +449,9 @@ impl HanaMediaAccessStore {
         raw_url: &str,
     ) -> Result<ImageMetaRow> {
         let q_table = quote_table_identifier("media_access.images_table", images_table)?;
-        let sql = format!(r#"SELECT TOP 1 "SLUG", "CHANNEL" FROM {q_table} WHERE "SOURCEURL" = ?"#);
+        let sql = format!(
+            r#"SELECT TOP 1 "SLUG", "CHANNEL", "BYTESIZE" FROM {q_table} WHERE "SOURCEURL" = ?"#
+        );
         let mut stmt = conn
             .connection()
             .prepare(&sql)
@@ -425,10 +473,12 @@ impl HanaMediaAccessStore {
         let mut iter = row.into_iter();
         let slug = next_opt_string(&mut iter);
         let channel = next_opt_string(&mut iter);
+        let byte_size = next_opt_i64(&mut iter);
         Ok(ImageMetaRow {
             exists: true,
             slug,
             channel,
+            byte_size,
         })
     }
 
@@ -563,6 +613,18 @@ fn next_opt_string(iter: &mut impl Iterator<Item = HdbValue<'static>>) -> Option
         HdbValue::NULL => None,
         HdbValue::STRING(s) => Some(s),
         other => Some(other.to_string()),
+    }
+}
+
+fn next_opt_i64(iter: &mut impl Iterator<Item = HdbValue<'static>>) -> Option<i64> {
+    let val = iter.next()?;
+    match val {
+        HdbValue::NULL => None,
+        HdbValue::BIGINT(n) => Some(n),
+        HdbValue::INT(n) => Some(i64::from(n)),
+        HdbValue::SMALLINT(n) => Some(i64::from(n)),
+        HdbValue::TINYINT(n) => Some(i64::from(n)),
+        other => other.to_string().trim().parse::<i64>().ok(),
     }
 }
 
@@ -734,6 +796,7 @@ mod tests {
                     exists: true,
                     slug: Some("my-tut".into()),
                     channel: Some("prod".into()),
+                    byte_size: Some(1024),
                 },
                 tutorial: Some(TutorialMetaRow {
                     status: Some("ACTIVE".into()),
@@ -741,8 +804,8 @@ mod tests {
                 }),
                 associated_visibility: Some("LISTED".into()),
                 catalog: Some(RepoCatalogRow {
-                    owner: None, // defaults to sap-tutorials
-                    repo: Some("abap-core-development".into()),
+                    owner: None,                                // defaults to sap-tutorials
+                    repo: Some("ABAP-Core-Development".into()), // case-insensitive repo match
                     branch: Some("main".into()),
                 }),
             },
@@ -753,18 +816,18 @@ mod tests {
         assert_eq!(d_stored.body.may_persist, Some(false));
         assert_eq!(d_stored.body.fallback_channel, Some(None));
 
-        // 4. Active published + cold (not stored yet) -> 200 cacheable=true, mayPersist=true
+        // 4. Active published UNLISTED + cold (not stored yet) -> 200 cacheable=true, mayPersist=true
         let d_cold = evaluate_public_media_access(
             &pub_src,
             &MediaAccessFacts {
                 image: ImageMetaRow::default(),
                 tutorial: Some(TutorialMetaRow {
                     status: Some("ACTIVE".into()),
-                    visibility: None, // defaults to LISTED
+                    visibility: Some("UNLISTED".into()),
                 }),
                 associated_visibility: None,
                 catalog: Some(RepoCatalogRow {
-                    owner: Some("sap-tutorials".into()),
+                    owner: Some("SAP-Tutorials".into()),
                     repo: Some("abap-core-development".into()),
                     branch: Some("main".into()),
                 }),
@@ -774,7 +837,114 @@ mod tests {
         assert_eq!(d_cold.body.cacheable, Some(true));
         assert_eq!(d_cold.body.may_persist, Some(true));
 
-        // 5. Unknown/unmatched catalog + associated ROLE_GATED -> 200 cacheable=false, fallbackChannel=prerelease
+        // 5. Unpublished / INACTIVE / non-LISTED-UNLISTED / non-catalog URLs MUST fail closed (404 allowed=false)
+        let d_missing = evaluate_public_media_access(&pub_src, &MediaAccessFacts::default());
+        assert_eq!(d_missing.status, StatusCode::NOT_FOUND);
+        assert!(!d_missing.body.allowed);
+
+        let d_inactive = evaluate_public_media_access(
+            &pub_src,
+            &MediaAccessFacts {
+                tutorial: Some(TutorialMetaRow {
+                    status: Some("INACTIVE".into()),
+                    visibility: Some("LISTED".into()),
+                }),
+                catalog: Some(RepoCatalogRow {
+                    owner: Some("sap-tutorials".into()),
+                    repo: Some("abap-core-development".into()),
+                    branch: Some("main".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(d_inactive.status, StatusCode::NOT_FOUND);
+        assert!(!d_inactive.body.allowed);
+
+        let d_non_listed = evaluate_public_media_access(
+            &pub_src,
+            &MediaAccessFacts {
+                tutorial: Some(TutorialMetaRow {
+                    status: Some("ACTIVE".into()),
+                    visibility: Some("ARCHIVED".into()),
+                }),
+                catalog: Some(RepoCatalogRow {
+                    owner: Some("sap-tutorials".into()),
+                    repo: Some("abap-core-development".into()),
+                    branch: Some("main".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(d_non_listed.status, StatusCode::NOT_FOUND);
+        assert!(!d_non_listed.body.allowed);
+
+        let foreign_owner = parse_media_url(
+            "https://raw.githubusercontent.com/evil-org/abap-core-development/main/tutorials/my-tut/01.png",
+        )
+        .unwrap();
+        let d_bad_owner = evaluate_public_media_access(
+            &foreign_owner,
+            &MediaAccessFacts {
+                tutorial: Some(TutorialMetaRow {
+                    status: Some("ACTIVE".into()),
+                    visibility: Some("LISTED".into()),
+                }),
+                catalog: Some(RepoCatalogRow {
+                    owner: Some("sap-tutorials".into()),
+                    repo: Some("abap-core-development".into()),
+                    branch: Some("main".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(d_bad_owner.status, StatusCode::NOT_FOUND);
+        assert!(!d_bad_owner.body.allowed);
+
+        let d_bad_branch = evaluate_public_media_access(
+            &pub_src,
+            &MediaAccessFacts {
+                tutorial: Some(TutorialMetaRow {
+                    status: Some("ACTIVE".into()),
+                    visibility: Some("LISTED".into()),
+                }),
+                catalog: Some(RepoCatalogRow {
+                    owner: Some("sap-tutorials".into()),
+                    repo: Some("abap-core-development".into()),
+                    branch: Some("master".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(d_bad_branch.status, StatusCode::NOT_FOUND);
+        assert!(!d_bad_branch.body.allowed);
+
+        // 6. Oversized stored image (> 25 MiB) -> 413 Payload Too Large (allowed=false)
+        let d_oversized = evaluate_public_media_access(
+            &pub_src,
+            &MediaAccessFacts {
+                image: ImageMetaRow {
+                    exists: true,
+                    slug: Some("my-tut".into()),
+                    channel: Some("prod".into()),
+                    byte_size: Some(i64::try_from(MAX_PUBLIC_MEDIA_BYTES + 1).unwrap()),
+                },
+                tutorial: Some(TutorialMetaRow {
+                    status: Some("ACTIVE".into()),
+                    visibility: Some("LISTED".into()),
+                }),
+                catalog: Some(RepoCatalogRow {
+                    owner: Some("sap-tutorials".into()),
+                    repo: Some("abap-core-development".into()),
+                    branch: Some("main".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(d_oversized.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!d_oversized.body.allowed);
+
+        // 7. Published tutorial whose historical image row belongs to a ROLE_GATED sibling ->
+        //    200 cacheable=false, mayPersist=false, fallbackChannel=prerelease
         let d_fallback = evaluate_public_media_access(
             &pub_src,
             &MediaAccessFacts {
@@ -782,10 +952,18 @@ mod tests {
                     exists: true,
                     slug: Some("beta-tut".into()),
                     channel: Some("prod".into()),
+                    byte_size: Some(2048),
                 },
-                tutorial: None,
+                tutorial: Some(TutorialMetaRow {
+                    status: Some("ACTIVE".into()),
+                    visibility: Some("LISTED".into()),
+                }),
                 associated_visibility: Some("ROLE_GATED".into()),
-                catalog: None,
+                catalog: Some(RepoCatalogRow {
+                    owner: Some("sap-tutorials".into()),
+                    repo: Some("abap-core-development".into()),
+                    branch: Some("main".into()),
+                }),
             },
         );
         assert_eq!(d_fallback.status, StatusCode::OK);

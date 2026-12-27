@@ -47,10 +47,11 @@ pub use dynamic_redirects::{
 };
 pub use error::{Result, XsRouterError};
 pub use headers::{HeaderPolicy, HeaderRuleAction, RouteHeaderRule, splice_csp_directive};
-pub use matcher::{MatchedRoute, RouteAction, RouteMatcher, expand_target};
+pub use matcher::{MatchedRoute, RouteAction, RouteMatcher, expand_target, validate_pathname};
 pub use proxy::{
-    DEFAULT_PROXY_TIMEOUT, NodeBackend, ProxyTarget, ReverseProxy, build_target_url,
-    filter_hop_by_hop_headers,
+    DEFAULT_PLATFORM_COOKIE_NAME, DEFAULT_PROXY_TIMEOUT, DEFAULT_SESSION_COOKIE_NAME, NodeBackend,
+    ProxyTarget, ReverseProxy, build_target_url, filter_hop_by_hop_headers,
+    sanitize_destination_request_headers, sanitize_destination_response_headers,
 };
 pub use redirects::{
     HitCounter, RedirectEngine, RedirectHit, RedirectRule, StaticDirIndex, is_safe_redirect_target,
@@ -303,6 +304,14 @@ async fn handle_xs_request(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
 
+    // 0. Reject ambiguous / path-traversal paths BEFORE hooks, redirects, or xs-app.json matching
+    // (matches `@sap/approuter` `url-utils.js#validatePathname`).
+    if validate_pathname(&path_and_query).is_err() {
+        let mut resp = bad_request_response();
+        state.headers.apply(&path_and_query, resp.headers_mut());
+        return resp;
+    }
+
     // 1. Optional pluggable pre-route hook
     if let Some(hook) = &state.pre_route_hook
         && let Some(mut resp) = hook(&req)
@@ -412,11 +421,21 @@ async fn handle_xs_request(
                     .await
             }
         }
+        RouteAction::RejectBadRequest => bad_request_response(),
     };
 
     // 4. Apply global xs-app.json responseHeaders + declarative route CSP splice rules
     state.headers.apply(&path_and_query, resp.headers_mut());
     resp
+}
+
+fn bad_request_response() -> Response {
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::from("Bad Request"))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 async fn delegate_or_error(
@@ -691,7 +710,7 @@ mod tests {
         assert!(devt_csps[0].contains("'unsafe-eval'"));
         assert!(devt_csps[0].contains("'wasm-unsafe-eval'"));
 
-        // 4. Path traversal rejected with 403 Forbidden
+        // 4. Path traversal rejected before route matching with 400 Bad Request
         let r_trav = app
             .clone()
             .oneshot(
@@ -701,7 +720,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r_trav.status(), StatusCode::FORBIDDEN);
+        assert_eq!(r_trav.status(), StatusCode::BAD_REQUEST);
 
         // 5. Redirects: AEM /group.foo.html, pre-indexed /topics/cap.html, and open-redirect blocked
         let r_aem = app
@@ -967,6 +986,150 @@ mod tests {
         assert_eq!(
             &r_mcp.into_body().collect().await.unwrap().to_bytes()[..],
             br#"{"mcp":"ok"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_route_confusion_dot_segments_and_isolates_destination_vs_node_cookies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let static_dir = tmp.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+
+        let srv_api = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp/search"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("set-cookie", "JSESSIONID=cap-ws-sid; Path=/; HttpOnly")
+                    .set_body_string("ok"),
+            )
+            .expect(1)
+            .mount(&srv_api)
+            .await;
+
+        let node_fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/login/callback"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "/")
+                    .insert_header(
+                        "set-cookie",
+                        "JSESSIONID=approuter-session; Path=/; HttpOnly; Secure",
+                    ),
+            )
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+
+        let config = XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap();
+        let app = XsRouter::new(config, tmp.path())
+            .unwrap()
+            .with_destination_url("srv-api", srv_api.uri())
+            .unwrap()
+            .with_node_backend(NodeBackend::Tcp(*node_fallback.address()))
+            .into_axum_router()
+            .unwrap();
+
+        // MED-05: encoded & raw dot-segments, encoded slashes, backslashes, NUL bytes -> 400 with 0 upstream hits
+        for bad in [
+            "/mcp/%2e%2e/admin/x",
+            "/mcp/..%2fadmin",
+            "/mcp/.%2E/.%2e/$api-docs/",
+            "/mcp/../admin/x",
+            "/mcp/%5cadmin",
+            "/mcp/foo%00bar",
+        ] {
+            let r_get = app
+                .clone()
+                .oneshot(Request::get(bad).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                r_get.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 on GET {bad}"
+            );
+
+            let r_post = app
+                .clone()
+                .oneshot(Request::post(bad).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                r_post.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 on POST {bad}"
+            );
+        }
+        assert!(srv_api.received_requests().await.unwrap().is_empty());
+        assert!(node_fallback.received_requests().await.unwrap().is_empty());
+
+        // MED-04: destination route strips JSESSIONID + internal headers and drops upstream JSESSIONID Set-Cookie
+        let r_dest = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp/search")
+                    .header("cookie", "JSESSIONID=user-apr-session; theme=dark")
+                    .header("x-approuter-authorization", "Bearer forged")
+                    .header("x-ias-token", "forged-ias")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dest.status(), StatusCode::OK);
+        assert!(r_dest.headers().get(http::header::SET_COOKIE).is_none());
+
+        let dest_reqs = srv_api.received_requests().await.unwrap();
+        assert_eq!(dest_reqs.len(), 1);
+        assert_eq!(
+            dest_reqs[0]
+                .headers
+                .get("cookie")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "theme=dark"
+        );
+        assert!(
+            dest_reqs[0]
+                .headers
+                .get("x-approuter-authorization")
+                .is_none()
+        );
+        assert!(dest_reqs[0].headers.get("x-ias-token").is_none());
+
+        // MED-04: Node supervisor delegation keeps client session/state cookie and passes Node's Set-Cookie through
+        let r_login = app
+            .oneshot(
+                Request::get("/login/callback?code=xyz")
+                    .header("cookie", "JSESSIONID=oauth-state-cookie")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_login.status(), StatusCode::FOUND);
+        assert_eq!(
+            r_login
+                .headers()
+                .get(http::header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "JSESSIONID=approuter-session; Path=/; HttpOnly; Secure"
+        );
+        let node_reqs = node_fallback.received_requests().await.unwrap();
+        assert_eq!(node_reqs.len(), 1);
+        assert_eq!(
+            node_reqs[0]
+                .headers
+                .get("cookie")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "JSESSIONID=oauth-state-cookie"
         );
     }
 }

@@ -32,8 +32,12 @@ pub const DEFAULT_AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default retry count for transient `429` / `5xx` upstream responses.
 pub const DEFAULT_MAX_RETRIES: usize = 2;
 
-/// Default maximum concurrent CPU-bound image processing tasks.
+/// Default maximum concurrent download + CPU-bound image processing tasks.
 pub const DEFAULT_MAX_CONCURRENT_PROCESSING: usize = 8;
+
+/// Default maximum aggregate reserved byte budget across concurrent cold media fetches
+/// (200 MiB, matching `tutorials-ims` `media-resource-budget.js`).
+pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 200 * 1024 * 1024;
 
 /// Build the default private channel redirect map (`qa` and `prerelease`).
 #[must_use]
@@ -108,10 +112,18 @@ pub struct ImgCdnConfig {
     /// Optional bearer token sent as `Authorization: Bearer <token>` on heal `POST` calls.
     pub heal_api_key: Option<SecretString>,
 
-    /// Maximum concurrent CPU-intensive decode/resize/encode tasks inside `spawn_blocking`.
+    /// Maximum concurrent download + CPU-intensive decode/resize/encode tasks.
     ///
+    /// Acquired **before** cold upstream/store fetches so buffered downloads are strictly bounded.
     /// Defaults to `8`.
     pub max_concurrent_processing: usize,
+
+    /// Maximum aggregate worst-case response byte reservation across concurrent cold fetches.
+    ///
+    /// Each active cold fetch reserves `min(max_body_bytes, max_in_flight_bytes)` before
+    /// issuing upstream network I/O (matching `tutorials-ims` `media-resource-budget.js`).
+    /// Defaults to `200 * 1024 * 1024` (200 MiB).
+    pub max_in_flight_bytes: usize,
 
     /// `Cache-Control` header value emitted on `200 OK` responses.
     ///
@@ -164,6 +176,7 @@ impl Default for ImgCdnConfig {
             heal_enabled: false,
             heal_api_key: None,
             max_concurrent_processing: DEFAULT_MAX_CONCURRENT_PROCESSING,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
             cache_control: DEFAULT_CACHE_CONTROL.to_string(),
             allow_private_ips: false,
             authorize_url: None,

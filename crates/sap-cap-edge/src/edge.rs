@@ -31,7 +31,8 @@ use crate::media_access::{
 };
 use crate::proxy::CapUpstreamProxy;
 use crate::rate_limit::{
-    DistributedRateLimitBackend, EdgeRateLimiter, RateLimitDecision, too_many_requests_response,
+    DistributedRateLimitBackend, EdgeRateLimiter, RateLimitDecision, TrustedProxyChain,
+    too_many_requests_response,
 };
 
 /// Header name identifying whether a response was served from the Rust edge cache or DB.
@@ -154,7 +155,11 @@ impl CapEdge {
         proxy: CapUpstreamProxy,
     ) -> Result<Self> {
         config.validate()?;
-        let rate_limiter = EdgeRateLimiter::new(&config.rate_limits)?;
+        let mut rate_limiter = EdgeRateLimiter::new(&config.rate_limits)?;
+        if let Some(hops) = &config.trusted_proxy_chain {
+            rate_limiter =
+                rate_limiter.with_trusted_proxy_chain(TrustedProxyChain::from_hops(hops));
+        }
         let invalidate_token = resolve_invalidate_token(&config);
 
         let mut routes_by_specificity: Vec<(usize, BlobRouteConfig)> =
@@ -2485,6 +2490,7 @@ mod tests {
                 exists: true,
                 slug: Some("my-tut".into()),
                 channel: Some("prod".into()),
+                byte_size: Some(4096),
             },
         );
         ma_store.insert_tutorial(

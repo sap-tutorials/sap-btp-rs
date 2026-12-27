@@ -111,6 +111,12 @@ struct ServiceInner {
     cache: Cache<CacheKey, Arc<ProcessedImage>>,
     heal_dedup: Cache<String, ()>,
     processing_semaphore: Arc<Semaphore>,
+    in_flight_kib_semaphore: Arc<Semaphore>,
+    per_request_kib_reservation: u32,
+}
+
+fn bytes_to_kib_permits(bytes: usize) -> usize {
+    bytes.max(1024).div_ceil(1024).min(Semaphore::MAX_PERMITS)
 }
 
 impl ImgCdnService {
@@ -155,6 +161,9 @@ impl ImgCdnService {
             .build();
 
         let permits = config.max_concurrent_processing.max(1);
+        let total_kib = bytes_to_kib_permits(config.max_in_flight_bytes.max(config.max_body_bytes));
+        let per_req_kib = bytes_to_kib_permits(config.max_body_bytes).min(total_kib);
+        let per_request_kib_reservation = u32::try_from(per_req_kib).unwrap_or(u32::MAX);
 
         Ok(Self {
             inner: Arc::new(ServiceInner {
@@ -163,6 +172,8 @@ impl ImgCdnService {
                 cache,
                 heal_dedup,
                 processing_semaphore: Arc::new(Semaphore::new(permits)),
+                in_flight_kib_semaphore: Arc::new(Semaphore::new(total_kib)),
+                per_request_kib_reservation,
             }),
         })
     }
@@ -171,6 +182,18 @@ impl ImgCdnService {
     #[must_use]
     pub fn config(&self) -> &ImgCdnConfig {
         &self.inner.config
+    }
+
+    /// Return the number of currently available cold download/processing permits.
+    #[must_use]
+    pub fn available_permits(&self) -> usize {
+        self.inner.processing_semaphore.available_permits()
+    }
+
+    /// Return the currently unreserved in-flight KiB budget.
+    #[must_use]
+    pub fn available_in_flight_kib(&self) -> usize {
+        self.inner.in_flight_kib_semaphore.available_permits()
     }
 
     /// Fetch, validate, authorize, process, and cache an image variant with single-flight coalescing.
@@ -366,24 +389,37 @@ impl ImgCdnService {
         accepts_webp: bool,
         may_persist: bool,
     ) -> Result<ProcessedImage> {
+        // Acquire both concurrency and worst-case response byte reservations BEFORE issuing
+        // any store/upstream cold download so buffered payloads never accumulate unboundedly.
+        let acquire_timeout = self.inner.config.timeout;
+        let (_request_permit, _byte_permit) = tokio::time::timeout(acquire_timeout, async {
+            let req_permit = self
+                .inner
+                .processing_semaphore
+                .acquire()
+                .await
+                .map_err(|_| ImgCdnError::Internal("image processing semaphore closed".into()))?;
+            let byte_permit = self
+                .inner
+                .in_flight_kib_semaphore
+                .acquire_many(self.inner.per_request_kib_reservation)
+                .await
+                .map_err(|_| ImgCdnError::Internal("image byte-budget semaphore closed".into()))?;
+            Ok::<_, ImgCdnError>((req_permit, byte_permit))
+        })
+        .await
+        .map_err(|_| ImgCdnError::ResourceBudgetExhausted)??;
+
         let (raw_bytes, content_type, source) = self
             .load_original_bytes(&validated_url, may_persist)
             .await?;
 
-        // Reject unsafe MIME types immediately before consuming a CPU semaphore permit.
         if !is_safe_image_mime(&content_type) {
             return Err(ImgCdnError::UnsupportedMediaType(content_type));
         }
 
-        let permit = self
-            .inner
-            .processing_semaphore
-            .acquire()
-            .await
-            .map_err(|_| ImgCdnError::Internal("image processing semaphore closed".into()))?;
-
         let max_pixels = self.inner.config.max_pixels;
-        let processed = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             process_image(
                 raw_bytes,
                 &content_type,
@@ -394,10 +430,7 @@ impl ImgCdnService {
             )
         })
         .await
-        .map_err(|e| ImgCdnError::Internal(format!("image worker panicked or cancelled: {e}")))??;
-
-        drop(permit);
-        Ok(processed)
+        .map_err(|e| ImgCdnError::Internal(format!("image worker panicked or cancelled: {e}")))?
     }
 
     /// Fetch raw original image bytes: store-first (if configured) with fail-open fallback
@@ -463,7 +496,7 @@ impl ImgCdnService {
         }
 
         let code = status.as_u16();
-        if code == 401 || code == 403 {
+        if matches!(code, 401 | 403 | 413 | 415) {
             return Err(ImgCdnError::UpstreamStatus(code));
         }
 
@@ -708,6 +741,7 @@ fn clone_shared_error(err: &ImgCdnError) -> ImgCdnError {
             }
         }
         ImgCdnError::UpstreamStatus(c) => ImgCdnError::UpstreamStatus(*c),
+        ImgCdnError::ResourceBudgetExhausted => ImgCdnError::ResourceBudgetExhausted,
         ImgCdnError::Http(e) => ImgCdnError::Internal(format!("upstream HTTP error: {e}")),
         ImgCdnError::ImageProcessing(m) => ImgCdnError::ImageProcessing(m.clone()),
         ImgCdnError::Internal(m) => ImgCdnError::Internal(m.clone()),

@@ -95,6 +95,13 @@ pub struct CapEdgeConfig {
     /// Maximum weighted byte capacity of the off-heap proxy response cache (default 64 MiB).
     #[serde(default = "default_proxy_cache_max_bytes")]
     pub proxy_cache_max_bytes: u64,
+
+    /// Optional ordered list of IP/CIDR allowlists per proxy hop (socket peer first, then
+    /// `X-Forwarded-For` right-to-left), matching `TRUSTED_PROXY_CHAIN` in `tutorials-ims`.
+    /// When omitted, `TRUSTED_PROXY_CHAIN` is read from the environment; if unset/empty,
+    /// rate limiting safely falls back to the TCP socket peer without trusting `X-Forwarded-For`.
+    #[serde(default)]
+    pub trusted_proxy_chain: Option<Vec<Vec<String>>>,
 }
 
 impl Default for CapEdgeConfig {
@@ -110,6 +117,7 @@ impl Default for CapEdgeConfig {
             media_access: None,
             proxy_cache: Vec::new(),
             proxy_cache_max_bytes: DEFAULT_PROXY_CACHE_MAX_BYTES,
+            trusted_proxy_chain: None,
         }
     }
 }
@@ -175,9 +183,29 @@ pub struct BlobRouteConfig {
     pub fallback_table: Option<String>,
 
     /// Optional version/ordering column on `fallback_table` (e.g. `"VERSION"`).
-    /// When set, fallback queries order by this column descending to pick the latest snapshot.
+    /// When set, fallback queries order by this column descending and filter against an
+    /// `ACTIVE` manifest row so staged (`PUBLISHING`) or aborted (`FAILED`) versions are never served.
     #[serde(default)]
     pub fallback_version_column: Option<String>,
+
+    /// Optional manifest table joined on versioned fallback queries
+    /// (e.g. `"COM_SAP_DEVELOPERS_IMS_CONTENTMANIFEST"`).
+    /// When omitted and `fallback_table` ends with `CONTENTFILES` (case-insensitive),
+    /// defaults automatically to the sibling `...CONTENTMANIFEST` table.
+    #[serde(default)]
+    pub fallback_manifest_table: Option<String>,
+
+    /// Version column on `fallback_manifest_table` (default `"VERSION"`).
+    #[serde(default = "default_manifest_version_column")]
+    pub fallback_manifest_version_column: String,
+
+    /// Status column on `fallback_manifest_table` (default `"STATUS"`).
+    #[serde(default = "default_manifest_status_column")]
+    pub fallback_manifest_status_column: String,
+
+    /// Required active status value on `fallback_manifest_table` (default `"ACTIVE"`).
+    #[serde(default = "default_manifest_active_value")]
+    pub fallback_manifest_active_value: String,
 
     /// Lookup key column name (default `"SLUG"`).
     #[serde(default = "default_key_column")]
@@ -289,6 +317,10 @@ impl BlobRouteConfig {
             table: table.into(),
             fallback_table: None,
             fallback_version_column: None,
+            fallback_manifest_table: None,
+            fallback_manifest_version_column: default_manifest_version_column(),
+            fallback_manifest_status_column: default_manifest_status_column(),
+            fallback_manifest_active_value: default_manifest_active_value(),
             key_column: default_key_column(),
             blob_column: default_blob_column(),
             hash_column: default_hash_column(),
@@ -362,6 +394,28 @@ impl BlobRouteConfig {
         if let Some(version_col) = &self.fallback_version_column {
             validate_sql_identifier("fallback_version_column", version_col)?;
         }
+        if let Some(manifest_table) = &self.fallback_manifest_table {
+            validate_table_identifier("fallback_manifest_table", manifest_table)?;
+        }
+        validate_sql_identifier(
+            "fallback_manifest_version_column",
+            &self.fallback_manifest_version_column,
+        )?;
+        validate_sql_identifier(
+            "fallback_manifest_status_column",
+            &self.fallback_manifest_status_column,
+        )?;
+        if self.fallback_manifest_active_value.trim().is_empty()
+            || self
+                .fallback_manifest_active_value
+                .bytes()
+                .any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(CapEdgeError::Config(
+                "fallback_manifest_active_value must be non-empty and free of control characters"
+                    .into(),
+            ));
+        }
         validate_sql_identifier("key_column", &self.key_column)?;
         validate_sql_identifier("blob_column", &self.blob_column)?;
         validate_sql_identifier("hash_column", &self.hash_column)?;
@@ -375,6 +429,35 @@ impl BlobRouteConfig {
             validate_sql_identifier("status_column", status_col)?;
         }
         Ok(())
+    }
+
+    /// Resolve the effective manifest table to `INNER JOIN` on versioned fallback queries.
+    ///
+    /// Returns explicit `fallback_manifest_table` when configured, or automatically derives
+    /// the sibling `...CONTENTMANIFEST` / `...ContentManifest` table whenever `query_table`
+    /// ends with `CONTENTFILES` (case-insensitive).
+    #[must_use]
+    pub fn effective_fallback_manifest_table(&self, query_table: &str) -> Option<String> {
+        if let Some(explicit) = self
+            .fallback_manifest_table
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(explicit.to_string());
+        }
+        let trimmed = query_table.trim();
+        if let Some(prefix) = trimmed.strip_suffix("CONTENTFILES") {
+            return Some(format!("{prefix}CONTENTMANIFEST"));
+        }
+        if let Some(prefix) = trimmed.strip_suffix("ContentFiles") {
+            return Some(format!("{prefix}ContentManifest"));
+        }
+        if trimmed.to_ascii_lowercase().ends_with("contentfiles") {
+            let prefix = &trimmed[..trimmed.len() - "contentfiles".len()];
+            return Some(format!("{prefix}CONTENTMANIFEST"));
+        }
+        None
     }
 
     /// Return `true` if `visibility` matches (case-insensitively) any configured
@@ -772,6 +855,18 @@ fn default_hash_column() -> String {
 
 fn default_mime_column() -> String {
     "MIMETYPE".to_string()
+}
+
+fn default_manifest_version_column() -> String {
+    "VERSION".to_string()
+}
+
+fn default_manifest_status_column() -> String {
+    "STATUS".to_string()
+}
+
+fn default_manifest_active_value() -> String {
+    "ACTIVE".to_string()
 }
 
 const fn default_true() -> bool {

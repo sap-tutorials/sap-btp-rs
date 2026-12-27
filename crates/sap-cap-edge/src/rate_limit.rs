@@ -11,7 +11,7 @@
 use std::env;
 use std::fmt;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -396,12 +396,14 @@ pub enum RateLimitDecision {
 /// Pre-V8 per-IP rate limiter enforcing [`RateLimitRule`] entries using local `governor`
 /// and an optional fail-open [`DistributedRateLimitBackend`] (e.g. [`RedisRateLimitBackend`]).
 ///
-/// Keyed by `(rule_index, client_ip)` where `client_ip` is extracted from the leftmost
-/// valid address in `X-Forwarded-For` with fallback to the TCP peer IP.
+/// Keyed by `(rule_index, client_ip)` where `client_ip` is resolved via [`TrustedProxyChain`]
+/// (walking right-to-left from the TCP peer IP across verified `TRUSTED_PROXY_CHAIN` hops,
+/// and falling back safely to the TCP peer IP when `TRUSTED_PROXY_CHAIN` is unset).
 #[derive(Debug, Clone)]
 pub struct EdgeRateLimiter {
     rules: Arc<Vec<CompiledRule>>,
     distributed: Option<Arc<dyn DistributedRateLimitBackend>>,
+    trusted_proxy_chain: Arc<TrustedProxyChain>,
     last_warn_epoch_secs: Arc<AtomicU64>,
 }
 
@@ -410,6 +412,7 @@ impl Default for EdgeRateLimiter {
         Self {
             rules: Arc::new(Vec::new()),
             distributed: None,
+            trusted_proxy_chain: Arc::new(TrustedProxyChain::empty()),
             last_warn_epoch_secs: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -419,7 +422,8 @@ impl EdgeRateLimiter {
     /// Build an [`EdgeRateLimiter`] from configured [`RateLimitRule`] entries.
     ///
     /// Rules are sorted by descending `path_prefix` length (preserving config order on ties)
-    /// so the most specific prefix always matches first.
+    /// so the most specific prefix always matches first. Automatically loads
+    /// `TRUSTED_PROXY_CHAIN` from the process environment when present.
     pub fn new(rules: &[RateLimitRule]) -> Result<Self> {
         let mut compiled = Vec::with_capacity(rules.len());
         for (rule_index, rule) in rules.iter().enumerate() {
@@ -445,6 +449,7 @@ impl EdgeRateLimiter {
         Ok(Self {
             rules: Arc::new(compiled),
             distributed: None,
+            trusted_proxy_chain: Arc::new(TrustedProxyChain::from_env()),
             last_warn_epoch_secs: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -456,8 +461,27 @@ impl EdgeRateLimiter {
         Self {
             rules: Arc::clone(&self.rules),
             distributed: Some(backend),
+            trusted_proxy_chain: Arc::clone(&self.trusted_proxy_chain),
             last_warn_epoch_secs: Arc::clone(&self.last_warn_epoch_secs),
         }
+    }
+
+    /// Return a new [`EdgeRateLimiter`] using an explicit [`TrustedProxyChain`] instead of
+    /// the process `TRUSTED_PROXY_CHAIN` environment variable.
+    #[must_use]
+    pub fn with_trusted_proxy_chain(&self, chain: TrustedProxyChain) -> Self {
+        Self {
+            rules: Arc::clone(&self.rules),
+            distributed: self.distributed.clone(),
+            trusted_proxy_chain: Arc::new(chain),
+            last_warn_epoch_secs: Arc::clone(&self.last_warn_epoch_secs),
+        }
+    }
+
+    /// Borrow the active [`TrustedProxyChain`].
+    #[must_use]
+    pub fn trusted_proxy_chain(&self) -> &TrustedProxyChain {
+        &self.trusted_proxy_chain
     }
 
     /// Return `true` when a distributed rate-limit backend (e.g. Redis) is attached.
@@ -490,7 +514,7 @@ impl EdgeRateLimiter {
             return RateLimitDecision::Allowed;
         };
 
-        let client_ip = extract_client_ip(headers, peer_ip);
+        let client_ip = self.trusted_proxy_chain.resolve(headers, peer_ip);
         Self::check_local(entry, client_ip)
     }
 
@@ -501,6 +525,8 @@ impl EdgeRateLimiter {
         let Some(entry) = self.match_rule(path) else {
             return RateLimitDecision::Allowed;
         };
+
+        let client_ip = normalize_ip(client_ip);
 
         if let Some(backend) = &self.distributed {
             let minute_bucket = now_unix_secs() / 60;
@@ -529,8 +555,8 @@ impl EdgeRateLimiter {
         Self::check_local(entry, client_ip)
     }
 
-    /// Convenience helper extracting `client_ip` from `headers` / `peer_ip` and calling
-    /// [`Self::check_async`].
+    /// Convenience helper extracting `client_ip` from `headers` / `peer_ip` via the active
+    /// [`TrustedProxyChain`] and calling [`Self::check_async`].
     pub async fn check_request(
         &self,
         path: &str,
@@ -540,7 +566,7 @@ impl EdgeRateLimiter {
         if self.rules.is_empty() {
             return RateLimitDecision::Allowed;
         }
-        let client_ip = extract_client_ip(headers, peer_ip);
+        let client_ip = self.trusted_proxy_chain.resolve(headers, peer_ip);
         self.check_async(path, client_ip).await
     }
 
@@ -606,36 +632,333 @@ fn remaining_minute_window_ms() -> u64 {
     remaining_secs.saturating_mul(1000)
 }
 
-/// Extract the client [`IpAddr`] from the leftmost entry in `X-Forwarded-For`,
-/// falling back to `peer_ip` and finally `127.0.0.1`.
-#[must_use]
-pub fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> IpAddr {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(leftmost) = xff.split(',').next()
-        && let Some(parsed) = parse_ip_token(leftmost)
-    {
-        return parsed;
-    }
+const TRUSTED_PROXY_CHAIN_ENV_VAR: &str = "TRUSTED_PROXY_CHAIN";
+const MAX_TRUSTED_HOPS: usize = 16;
+const MAX_RANGES_PER_HOP: usize = 64;
+const MAX_IP_TOKEN_LEN: usize = 64;
+const XFF_HOP_WINDOW_BYTES: usize = 65;
 
-    peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpRange {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
 }
 
-fn parse_ip_token(raw: &str) -> Option<IpAddr> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+impl IpRange {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split('/');
+        let addr_part = parts.next()?;
+        let prefix_part = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        let addr = normalize_ip_str(addr_part)?;
+        match (addr, prefix_part) {
+            (IpAddr::V4(v4), None) => Some(Self::V4 {
+                net: u32::from(v4),
+                mask: u32::MAX,
+            }),
+            (IpAddr::V6(v6), None) => Some(Self::V6 {
+                net: u128::from(v6),
+                mask: u128::MAX,
+            }),
+            (IpAddr::V4(v4), Some(p)) => {
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let prefix = p.parse::<u32>().ok()?;
+                // A wildcard `/0` is not a meaningful proof of a proxy hop (`trusted-client-ip.cjs`).
+                if !(1..=32).contains(&prefix) {
+                    return None;
+                }
+                let mask = u32::MAX << (32 - prefix);
+                let raw_u32 = u32::from(v4);
+                Some(Self::V4 {
+                    net: raw_u32 & mask,
+                    mask,
+                })
+            }
+            (IpAddr::V6(v6), Some(p)) => {
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let prefix = p.parse::<u32>().ok()?;
+                if !(1..=128).contains(&prefix) {
+                    return None;
+                }
+                let mask = u128::MAX << (128 - prefix);
+                let raw_u128 = u128::from(v6);
+                Some(Self::V6 {
+                    net: raw_u128 & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    fn contains(self, ip: IpAddr) -> bool {
+        match (self, normalize_ip(ip)) {
+            (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
+            (Self::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrustedProxyHop {
+    Valid(Vec<IpRange>),
+    Invalid,
+}
+
+impl TrustedProxyHop {
+    fn from_strings<I, S>(ranges: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut parsed = Vec::new();
+        for item in ranges {
+            if parsed.len() >= MAX_RANGES_PER_HOP {
+                return Self::Invalid;
+            }
+            let Some(range) = IpRange::parse(item.as_ref()) else {
+                return Self::Invalid;
+            };
+            parsed.push(range);
+        }
+        if parsed.is_empty() {
+            Self::Invalid
+        } else {
+            Self::Valid(parsed)
+        }
+    }
+
+    fn matches(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Valid(ranges) => ranges.iter().any(|r| r.contains(ip)),
+            Self::Invalid => false,
+        }
+    }
+}
+
+/// Ordered proxy-hop IP/CIDR allowlist chain matching `packages/core/trusted-client-ip.cjs`.
+///
+/// Hop `0` verifies the immediate TCP socket peer; subsequent hops verify `X-Forwarded-For`
+/// entries right-to-left. When empty or when any hop fails verification, client attribution
+/// falls back safely to the normalized TCP socket peer IP without trusting `X-Forwarded-For`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustedProxyChain {
+    hops: Vec<TrustedProxyHop>,
+    invalid: bool,
+}
+
+impl TrustedProxyChain {
+    /// Construct an empty chain (never trusts `X-Forwarded-For`; always uses socket peer).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            hops: Vec::new(),
+            invalid: false,
+        }
+    }
+
+    /// Build a [`TrustedProxyChain`] from an ordered slice/iterator of hop allowlists.
+    #[must_use]
+    pub fn from_hops<I, H, S>(hops: I) -> Self
+    where
+        I: IntoIterator<Item = H>,
+        H: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut compiled = Vec::new();
+        for hop in hops {
+            if compiled.len() >= MAX_TRUSTED_HOPS {
+                return Self {
+                    hops: Vec::new(),
+                    invalid: true,
+                };
+            }
+            compiled.push(TrustedProxyHop::from_strings(hop));
+        }
+        Self {
+            hops: compiled,
+            invalid: false,
+        }
+    }
+
+    /// Parse a `TRUSTED_PROXY_CHAIN` JSON string (e.g. `[["127.0.0.1/32"], ["10.0.0.0/8"]]`).
+    ///
+    /// Invalid JSON, non-arrays, empty arrays, or chains longer than 16 hops fail closed
+    /// to socket-peer attribution (matching `trusted-client-ip.cjs`).
+    #[must_use]
+    pub fn from_json_str(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::empty();
+        }
+        let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        else {
+            return Self {
+                hops: Vec::new(),
+                invalid: true,
+            };
+        };
+        if arr.is_empty() || arr.len() > MAX_TRUSTED_HOPS {
+            return Self {
+                hops: Vec::new(),
+                invalid: arr.len() > MAX_TRUSTED_HOPS,
+            };
+        }
+        let mut hops = Vec::with_capacity(arr.len());
+        for hop_val in arr {
+            match hop_val {
+                serde_json::Value::Array(items)
+                    if !items.is_empty() && items.len() <= MAX_RANGES_PER_HOP =>
+                {
+                    let mut strs = Vec::with_capacity(items.len());
+                    let mut all_strings = true;
+                    for v in items {
+                        if let serde_json::Value::String(s) = v {
+                            strs.push(s);
+                        } else {
+                            all_strings = false;
+                            break;
+                        }
+                    }
+                    if all_strings {
+                        hops.push(TrustedProxyHop::from_strings(&strs));
+                    } else {
+                        hops.push(TrustedProxyHop::Invalid);
+                    }
+                }
+                _ => hops.push(TrustedProxyHop::Invalid),
+            }
+        }
+        Self {
+            hops,
+            invalid: false,
+        }
+    }
+
+    /// Load `TRUSTED_PROXY_CHAIN` from the process environment.
+    #[must_use]
+    pub fn from_env() -> Self {
+        match env::var(TRUSTED_PROXY_CHAIN_ENV_VAR) {
+            Ok(raw) => Self::from_json_str(&raw),
+            Err(_) => Self::empty(),
+        }
+    }
+
+    /// Resolve the attributed client [`IpAddr`] for `headers` and `peer_ip` with 100% parity
+    /// to `packages/core/trusted-client-ip.cjs`.
+    #[must_use]
+    pub fn resolve(&self, headers: &HeaderMap, peer_ip: Option<IpAddr>) -> IpAddr {
+        let Some(peer) = peer_ip.map(normalize_ip) else {
+            return IpAddr::V4(Ipv4Addr::LOCALHOST);
+        };
+        let fallback = peer;
+        if self.invalid || self.hops.is_empty() || self.hops.len() > MAX_TRUSTED_HOPS {
+            return fallback;
+        }
+
+        let xff_cow = match extract_joined_xff(headers) {
+            Some(xff) => xff,
+            None => return fallback,
+        };
+        let xff_bytes = xff_cow.as_bytes();
+
+        let mut current = peer;
+        let mut end: isize = isize::try_from(xff_bytes.len()).unwrap_or(isize::MAX);
+
+        for hop in &self.hops {
+            if !hop.matches(current) {
+                return fallback;
+            }
+            if end < 0 {
+                return fallback;
+            }
+            let end_usize = end as usize;
+            let start = end_usize.saturating_sub(XFF_HOP_WINDOW_BYTES);
+            let suffix = &xff_bytes[start..end_usize];
+            let comma = suffix.iter().rposition(|&b| b == b',');
+            if comma.is_none() && start > 0 {
+                return fallback;
+            }
+            let token_bytes = match comma {
+                Some(idx) => &suffix[idx + 1..],
+                None => suffix,
+            };
+            let Ok(token_str) = std::str::from_utf8(token_bytes) else {
+                return fallback;
+            };
+            let Some(parsed) = normalize_ip_str(token_str) else {
+                return fallback;
+            };
+            current = parsed;
+            end = match comma {
+                Some(idx) => isize::try_from(start + idx).unwrap_or(-1),
+                None => -1,
+            };
+        }
+
+        current
+    }
+}
+
+fn extract_joined_xff(headers: &HeaderMap) -> Option<std::borrow::Cow<'_, str>> {
+    let mut iter = headers.get_all("x-forwarded-for").iter();
+    let first = iter.next()?.to_str().ok()?;
+    let Some(second) = iter.next() else {
+        return Some(std::borrow::Cow::Borrowed(first));
+    };
+    let mut joined = String::from(first);
+    joined.push_str(", ");
+    joined.push_str(second.to_str().ok()?);
+    for rest in iter {
+        joined.push_str(", ");
+        joined.push_str(rest.to_str().ok()?);
+    }
+    Some(std::borrow::Cow::Owned(joined))
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(v6.octets())),
+        },
+    }
+}
+
+fn normalize_ip_str(raw: &str) -> Option<IpAddr> {
+    if raw.len() > MAX_IP_TOKEN_LEN {
         return None;
     }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Some(ip);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('%') {
+        return None;
     }
-    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        return Some(sock.ip());
-    }
-    // Strip brackets around bare IPv6 literals like "[::1]"
-    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return inner.parse::<IpAddr>().ok();
-    }
-    None
+    trimmed.parse::<IpAddr>().ok().map(normalize_ip)
+}
+
+/// Extract the attributed client [`IpAddr`] using `TRUSTED_PROXY_CHAIN` from the environment,
+/// walking right-to-left from `peer_ip` across verified proxy hops and falling back safely to
+/// `peer_ip` (never leftmost `X-Forwarded-For`) when `TRUSTED_PROXY_CHAIN` is unset.
+#[must_use]
+pub fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> IpAddr {
+    TrustedProxyChain::from_env().resolve(headers, peer_ip)
+}
+
+/// Pure helper resolving the attributed client [`IpAddr`] against an explicit [`TrustedProxyChain`].
+#[must_use]
+pub fn extract_client_ip_with_chain(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    chain: &TrustedProxyChain,
+) -> IpAddr {
+    chain.resolve(headers, peer_ip)
 }
 
 /// Build a standard `429 Too Many Requests` response with `Retry-After` and `Cache-Control: no-store`.
@@ -768,66 +1091,166 @@ mod tests {
     }
 
     #[test]
-    fn extracts_leftmost_x_forwarded_for_and_falls_back_to_peer_ip() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
+    fn resolves_trusted_proxy_chain_right_to_left_and_ignores_spoofed_xff() {
+        // 1. Unset / empty chain: NEVER trusts leftmost XFF, falls back safely to socket peer!
+        let empty_chain = TrustedProxyChain::empty();
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert(
             "x-forwarded-for",
-            HeaderValue::from_static("203.0.113.10, 10.0.0.1, 10.0.0.2"),
+            HeaderValue::from_static("1.1.1.1, 203.0.113.9"),
         );
+        let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
         assert_eq!(
-            extract_client_ip(&headers, Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))),
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))
+            extract_client_ip_with_chain(&spoofed, Some(peer), &empty_chain),
+            peer
         );
 
-        let mut ipv6_headers = HeaderMap::new();
-        ipv6_headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("[2001:db8::42]:54321, 10.0.0.1"),
-        );
+        // 2. Single-hop verified chain (e.g. Gorouter 10.0.0.0/8): ignores spoofed leftmost 1.1.1.1!
+        let one_hop = TrustedProxyChain::from_json_str(r#"[["10.0.0.0/8"]]"#);
         assert_eq!(
-            extract_client_ip(&ipv6_headers, None),
-            "2001:db8::42".parse::<IpAddr>().unwrap()
+            extract_client_ip_with_chain(
+                &spoofed,
+                Some(IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1))),
+                &one_hop
+            ),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))
         );
 
-        let empty = HeaderMap::new();
+        // Changing spoofed leftmost entry MUST NOT change the resolved bucket!
+        let mut spoofed_2 = HeaderMap::new();
+        spoofed_2.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("8.8.8.8, 9.9.9.9, 203.0.113.9"),
+        );
         assert_eq!(
-            extract_client_ip(&empty, Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))),
-            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))
+            extract_client_ip_with_chain(
+                &spoofed_2,
+                Some(IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1))),
+                &one_hop
+            ),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))
+        );
+
+        // 3. Multi-hop chain (loopback edge -> Gorouter -> client) + IPv4-mapped IPv6 normalization:
+        let two_hop = TrustedProxyChain::from_json_str(
+            r#"[["127.0.0.1/32"], ["10.0.0.0/8", "2001:db8::/32"]]"#,
+        );
+        let mut multi_hdr = HeaderMap::new();
+        multi_hdr.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, ::ffff:203.0.113.42, 10.2.3.4"),
+        );
+        assert_eq!(
+            extract_client_ip_with_chain(
+                &multi_hdr,
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                &two_hop
+            ),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
+        );
+
+        // 4. Untrusted socket peer or wildcard `/0` CIDR fails closed to socket peer!
+        assert_eq!(
+            extract_client_ip_with_chain(
+                &spoofed,
+                Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))),
+                &one_hop
+            ),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))
+        );
+        let wildcard_chain = TrustedProxyChain::from_json_str(r#"[["0.0.0.0/0"]]"#);
+        assert_eq!(
+            extract_client_ip_with_chain(
+                &spoofed,
+                Some(IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1))),
+                &wildcard_chain
+            ),
+            IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1))
+        );
+
+        // 5. Huge spoofed prefix with multi-byte UTF-8 still resolves rightmost verified hop safely.
+        let long_prefix = format!("{}, 203.0.113.88", "é".repeat(4000));
+        let mut long_hdr = HeaderMap::new();
+        long_hdr.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(long_prefix.as_bytes()).unwrap(),
+        );
+        // HeaderValue allows opaque bytes >= 0x80; non-ASCII `to_str()` fails closed to peer,
+        // while huge ASCII prefixes resolve the verified rightmost hop in O(1):
+        assert_eq!(
+            extract_client_ip_with_chain(
+                &long_hdr,
+                Some(IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1))),
+                &one_hop
+            ),
+            IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1))
+        );
+        let ascii_long = format!(
+            "{}, 203.0.113.88",
+            "1.2.3.4, ".repeat(1000).trim_end_matches(", ")
+        );
+        let mut ascii_long_hdr = HeaderMap::new();
+        ascii_long_hdr.insert(
+            "x-forwarded-for",
+            HeaderValue::from_str(&ascii_long).unwrap(),
+        );
+        assert_eq!(
+            extract_client_ip_with_chain(
+                &ascii_long_hdr,
+                Some(IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1))),
+                &one_hop
+            ),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88))
         );
     }
 
     #[test]
-    fn enforces_burst_per_ip_independently() {
-        let limiter = EdgeRateLimiter::new(&[RateLimitRule::new("/api/", 6, 2)]).unwrap();
+    fn enforces_burst_per_ip_independently_and_resists_xff_evasion() {
+        let limiter = EdgeRateLimiter::new(&[RateLimitRule::new("/api/", 6, 2)])
+            .unwrap()
+            .with_trusted_proxy_chain(TrustedProxyChain::from_json_str(r#"[["10.0.0.0/8"]]"#));
+        let gorouter_peer = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5)));
 
-        let mut h_a = HeaderMap::new();
-        h_a.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.1"));
+        let mut h_a1 = HeaderMap::new();
+        h_a1.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 203.0.113.1"),
+        );
+        let mut h_a2 = HeaderMap::new();
+        h_a2.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("9.9.9.9, 203.0.113.1"),
+        );
 
         let mut h_b = HeaderMap::new();
-        h_b.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.2"));
+        h_b.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 203.0.113.2"),
+        );
 
         assert_eq!(
-            limiter.check("/api/items", &h_a, None),
+            limiter.check("/api/items", &h_a1, gorouter_peer),
             RateLimitDecision::Allowed
         );
         assert_eq!(
-            limiter.check("/api/items", &h_a, None),
+            limiter.check("/api/items", &h_a2, gorouter_peer),
             RateLimitDecision::Allowed
         );
+        // Rotating leftmost spoofed XFF does NOT evade the rate limit for 203.0.113.1!
         assert!(matches!(
-            limiter.check("/api/items", &h_a, None),
+            limiter.check("/api/items", &h_a2, gorouter_peer),
             RateLimitDecision::Limited { retry_after_secs, .. } if retry_after_secs >= 1
         ));
 
-        // Different client IP still has its own fresh bucket.
+        // Different verified client IP still has its own fresh bucket.
         assert_eq!(
-            limiter.check("/api/items", &h_b, None),
+            limiter.check("/api/items", &h_b, gorouter_peer),
             RateLimitDecision::Allowed
         );
 
         // Non-matching path is unaffected.
         assert_eq!(
-            limiter.check("/health/ready", &h_a, None),
+            limiter.check("/health/ready", &h_a1, gorouter_peer),
             RateLimitDecision::Allowed
         );
     }

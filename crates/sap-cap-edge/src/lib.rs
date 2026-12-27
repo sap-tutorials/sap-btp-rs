@@ -58,15 +58,16 @@ pub use error::{CapEdgeError, Result};
 pub use media_access::{
     DEFAULT_MEDIA_ACCESS_CACHE_MAX_ENTRIES, DEFAULT_MEDIA_ACCESS_CACHE_TTL_SECS,
     DEFAULT_MEDIA_ACCESS_PATH, HanaMediaAccessStore, ImageMetaRow, InMemoryMediaAccessStore,
-    MediaAccessConfig, MediaAccessDecision, MediaAccessFacts, MediaAccessFuture,
-    MediaAccessResponseBody, MediaAccessStore, ParsedMediaUrl, RepoCatalogRow, TutorialMetaRow,
-    evaluate_public_media_access, parse_media_url,
+    MAX_PUBLIC_MEDIA_BYTES, MediaAccessConfig, MediaAccessDecision, MediaAccessFacts,
+    MediaAccessFuture, MediaAccessResponseBody, MediaAccessStore, ParsedMediaUrl, RepoCatalogRow,
+    TutorialMetaRow, evaluate_public_media_access, parse_media_url,
 };
 pub use proxy::CapUpstreamProxy;
 pub use rate_limit::{
     DEFAULT_REDIS_RATE_LIMIT_TIMEOUT, DistributedRateLimitBackend, DistributedWindowStatus,
     EdgeRateLimiter, RATE_LIMIT_LUA_SCRIPT, RateLimitBackendFuture, RateLimitDecision,
-    RedisRateLimitBackend, extract_client_ip, is_cluster_enabled_info, too_many_requests_response,
+    RedisRateLimitBackend, TrustedProxyChain, extract_client_ip, extract_client_ip_with_chain,
+    is_cluster_enabled_info, too_many_requests_response,
 };
 pub use supervisor::{
     CapSupervisor, DEFAULT_INTERNAL_PORT, ReadinessProbe, SupervisorConfig, run_bypass_passthrough,

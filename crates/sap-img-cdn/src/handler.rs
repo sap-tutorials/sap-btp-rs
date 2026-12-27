@@ -1169,4 +1169,174 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/webp");
     }
+
+    #[tokio::test]
+    async fn e2e_enforces_byte_limits_and_respects_authorize_and_store_413_without_origin_fetch() {
+        let origin = MockServer::start().await;
+        let store = MockServer::start().await;
+        let auth = MockServer::start().await;
+
+        let url_auth_413 = format!("{}/org/repo/main/oversized-auth.png", origin.uri());
+        let url_store_413 = format!("{}/org/repo/main/oversized-store.png", origin.uri());
+        let url_origin_big = format!("{}/org/repo/main/oversized-origin.png", origin.uri());
+
+        // Origin MUST NOT be hit for authorize-413 or store-413; only hit once for url_origin_big.
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/oversized-auth.png"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/oversized-store.png"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/oversized-origin.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(vec![0u8; 4096], "image/png"))
+            .expect(1)
+            .mount(&origin)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/content/media-access"))
+            .and(query_param("u", url_auth_413.as_str()))
+            .respond_with(ResponseTemplate::new(413).set_body_json(serde_json::json!({
+                "allowed": false
+            })))
+            .expect(1)
+            .mount(&auth)
+            .await;
+        for allowed_u in [&url_store_413, &url_origin_big] {
+            Mock::given(method("GET"))
+                .and(path("/content/media-access"))
+                .and(query_param("u", allowed_u.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "allowed": true
+                })))
+                .expect(1)
+                .mount(&auth)
+                .await;
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/content/image-source"))
+            .and(query_param("u", url_store_413.as_str()))
+            .respond_with(ResponseTemplate::new(413))
+            .expect(1)
+            .mount(&store)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/content/image-source"))
+            .and(query_param("u", url_origin_big.as_str()))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&store)
+            .await;
+
+        let mut cfg = test_config_for(&origin, Some(&store));
+        cfg.authorize_url = Some(format!("{}/content/media-access", auth.uri()));
+        cfg.max_body_bytes = 1024;
+        let app = img_cdn_router(ImgCdnService::new(cfg).unwrap());
+
+        for target in [&url_auth_413, &url_store_413, &url_origin_big] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/img-cdn?{}", encode_query_param(target)))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "expected 413 for {target}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_acquires_download_and_byte_permits_before_upstream_cold_fetch() {
+        let origin = MockServer::start().await;
+        let png = make_png_bytes(32, 32);
+
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/slow1.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(png.clone(), "image/png")
+                    .set_delay(Duration::from_millis(200)),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/org/repo/main/slow2.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png, "image/png"))
+            .expect(1)
+            .mount(&origin)
+            .await;
+
+        let mut cfg = test_config_for(&origin, None);
+        cfg.max_concurrent_processing = 1;
+        cfg.max_body_bytes = 1024 * 1024;
+        cfg.max_in_flight_bytes = 1024 * 1024;
+        let service = ImgCdnService::new(cfg).unwrap();
+        assert_eq!(service.available_permits(), 1);
+        assert_eq!(service.available_in_flight_kib(), 1024);
+
+        let app = img_cdn_router(service.clone());
+        let u1 = format!("{}/org/repo/main/slow1.png", origin.uri());
+        let u2 = format!("{}/org/repo/main/slow2.png", origin.uri());
+
+        let app1 = app.clone();
+        let t1 = tokio::spawn(async move {
+            app1.oneshot(
+                Request::builder()
+                    .uri(format!("/img-cdn?{}", encode_query_param(&u1)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+
+        // Wait until request 1 is in flight on the delayed origin response.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(service.available_permits(), 0);
+        assert_eq!(service.available_in_flight_kib(), 0);
+
+        let app2 = app.clone();
+        let t2 = tokio::spawn(async move {
+            app2.oneshot(
+                Request::builder()
+                    .uri(format!("/img-cdn?{}", encode_query_param(&u2)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+
+        // Give task 2 a moment to queue on the permit BEFORE request 1 finishes:
+        // origin MUST still have received only slow1.png, NOT slow2.png!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let reqs_mid = origin.received_requests().await.unwrap();
+        assert_eq!(
+            reqs_mid.len(),
+            1,
+            "second cold request must wait on permit before issuing upstream HTTP fetch"
+        );
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        assert_eq!(r1.unwrap().status(), StatusCode::OK);
+        assert_eq!(r2.unwrap().status(), StatusCode::OK);
+        assert_eq!(service.available_permits(), 1);
+        assert_eq!(service.available_in_flight_kib(), 1024);
+    }
 }

@@ -57,6 +57,8 @@ pub enum RouteAction {
     },
     /// Fail-closed delegation to the supervised Node `@sap/approuter` process.
     DelegateToNode,
+    /// Reject ambiguous / path-traversal request paths with `400 Bad Request` before routing.
+    RejectBadRequest,
 }
 
 #[derive(Debug)]
@@ -255,6 +257,9 @@ impl RouteMatcher {
     /// - Any mutating HTTP method (anything other than `GET`, `HEAD`, `OPTIONS`) when `csrfProtection != Some(false)`
     #[must_use]
     pub fn classify(&self, method: &Method, path_and_query: &str) -> RouteAction {
+        if validate_pathname(path_and_query).is_err() {
+            return RouteAction::RejectBadRequest;
+        }
         if self.is_delegated_prefix(path_and_query) || self.is_reserved_auth_path(path_and_query) {
             return RouteAction::DelegateToNode;
         }
@@ -267,6 +272,11 @@ impl RouteMatcher {
     /// Classify an already-matched route for the given HTTP `method`.
     #[must_use]
     pub fn classify_matched(&self, method: &Method, matched: &MatchedRoute) -> RouteAction {
+        if validate_pathname(&matched.original_path_and_query).is_err()
+            || validate_pathname(&matched.rewritten_path).is_err()
+        {
+            return RouteAction::RejectBadRequest;
+        }
         if self.is_delegated_prefix(&matched.original_path_and_query)
             || self.is_reserved_auth_path(&matched.original_path_and_query)
         {
@@ -418,6 +428,122 @@ pub fn expand_target(template: &str, caps: &Captures<'_>) -> String {
     }
 
     out
+}
+
+/// Maximum iterative percent-decode passes when validating request pathnames
+/// (matches `@sap/approuter` `url-utils.js` `MAX_DECODE_ITERATIONS = 5`).
+const MAX_PATHNAME_DECODE_ITERATIONS: usize = 5;
+
+/// Validate the pathname component of `path_and_query` before route matching or proxying.
+///
+/// Mirrors `@sap/approuter` `url-utils.js#validatePathname` and rejects with
+/// [`XsRouterError::PathTraversal`] any path (raw or iteratively percent-decoded up to 5 passes)
+/// that contains:
+/// - dot segments (`"."` or `".."`, raw or percent-encoded such as `%2e` / `%252e`)
+/// - backslash separators (`\` or `%5c` / `%5C`)
+/// - NUL bytes (`\0` or `%00`)
+/// - percent-encoded forward slashes (`%2f` / `%2F`)
+/// - malformed percent escapes on the raw wire path or invalid UTF-8 sequences
+/// - more than 5 nested percent-encoding layers
+pub fn validate_pathname(path_and_query: &str) -> Result<()> {
+    let pathname = strip_query_and_fragment(path_and_query);
+    if pathname.is_empty() || !pathname.starts_with('/') {
+        return Err(XsRouterError::PathTraversal(path_and_query.to_string()));
+    }
+
+    let mut current = pathname.to_string();
+    let mut iterations = 0usize;
+
+    loop {
+        if has_forbidden_pathname_tokens(&current) {
+            return Err(XsRouterError::PathTraversal(path_and_query.to_string()));
+        }
+
+        let strict_hex = iterations == 0;
+        let Some(decoded) = decode_pathname_once(&current, strict_hex) else {
+            return Err(XsRouterError::PathTraversal(path_and_query.to_string()));
+        };
+
+        if decoded == current {
+            return Ok(());
+        }
+
+        iterations += 1;
+        if iterations > MAX_PATHNAME_DECODE_ITERATIONS {
+            return Err(XsRouterError::PathTraversal(path_and_query.to_string()));
+        }
+
+        current = decoded;
+    }
+}
+
+fn has_forbidden_pathname_tokens(pathname: &str) -> bool {
+    if pathname.contains('\0') || pathname.contains('\\') {
+        return true;
+    }
+
+    let bytes = pathname.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            let b = (hi << 4) | lo;
+            // Reject encoded NUL (%00), encoded forward slash (%2f/%2F), and encoded backslash (%5c/%5C).
+            if b == 0 || b == b'/' || b == b'\\' {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+
+    pathname.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+fn decode_pathname_once(input: &str, strict_hex: bool) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+            {
+                let b = (hi << 4) | lo;
+                if b == 0 {
+                    return None;
+                }
+                out.push(b);
+                i += 3;
+                continue;
+            }
+            if strict_hex {
+                return None;
+            }
+            // Subsequent decode passes treat bare `%` (from a prior `%25` decode) literally,
+            // matching `@sap/approuter` `decodedPath.replace(/%(?![0-9A-Fa-f]{2})/g, '%25')`.
+            out.push(b'%');
+            i += 1;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn strip_query_and_fragment(path_and_query: &str) -> &str {
@@ -741,5 +867,64 @@ mod tests {
             matcher.classify(&Method::GET, "/search-results.html"),
             RouteAction::StaticLocal { .. }
         ));
+    }
+
+    #[test]
+    fn rejects_dot_segments_backslashes_nul_and_encoded_slashes_before_matching() {
+        let config = XsAppConfig::from_json_str(REALISTIC_XS_APP).unwrap();
+        let matcher = RouteMatcher::compile(&config).unwrap();
+
+        for bad in [
+            "/.",
+            "/..",
+            "/./admin-ui/index.html",
+            "/../etc/passwd",
+            "/content/../admin-ui/index.html",
+            "/mcp/%2e%2e/admin/x",
+            "/mcp/.%2E/admin/x",
+            "/mcp/%2e./admin/x",
+            "/mcp/%252e%252e/admin/x",
+            "/mcp/%2e/search",
+            "/mcp/..%2fadmin",
+            "/mcp/..%2Fadmin",
+            "/mcp/a%2fb",
+            "/mcp/%252fadmin",
+            "/mcp\\admin",
+            "/mcp/%5cadmin",
+            "/mcp/%5Cadmin",
+            "/mcp/foo\0bar",
+            "/mcp/foo%00bar",
+            "/mcp/%c0%afadmin",
+            "/mcp/%GGbad",
+        ] {
+            assert!(
+                validate_pathname(bad).is_err(),
+                "expected validate_pathname to reject {bad:?}"
+            );
+            assert_eq!(
+                matcher.classify(&Method::GET, bad),
+                RouteAction::RejectBadRequest,
+                "expected RejectBadRequest for {bad:?}"
+            );
+            assert_eq!(
+                matcher.classify(&Method::POST, bad),
+                RouteAction::RejectBadRequest,
+                "expected RejectBadRequest on POST for {bad:?}"
+            );
+        }
+
+        // Legitimate paths (including `.well-known`, file extensions, literal `%25`, and `%2F` in query string) pass.
+        for good in [
+            "/",
+            "/.well-known/mcp.json",
+            "/tutorials/cap-intro.model.json?v=2",
+            "/files/100%25-pure.pdf",
+            "/img-cdn?u=https%3A%2F%2Fraw.githubusercontent.com%2Fsap-tutorials%2FTutorials%2Fmain%2Fa.png&ref=..%2fx",
+        ] {
+            assert!(
+                validate_pathname(good).is_ok(),
+                "expected validate_pathname to accept {good:?}"
+            );
+        }
     }
 }

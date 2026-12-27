@@ -73,6 +73,10 @@ pub enum ImgCdnError {
     #[error("image processing failed: {0}")]
     ImageProcessing(String),
 
+    /// Cold download/processing concurrency or byte reservation timed out under load.
+    #[error("media resource budget exhausted")]
+    ResourceBudgetExhausted,
+
     /// Internal runtime error (e.g. blocking worker join failure).
     #[error("internal img-cdn error: {0}")]
     Internal(String),
@@ -93,6 +97,7 @@ impl ImgCdnError {
                 401 => StatusCode::UNAUTHORIZED,
                 403 => StatusCode::FORBIDDEN,
                 404 => StatusCode::NOT_FOUND,
+                413 => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => StatusCode::BAD_GATEWAY,
             },
             Self::AuthorizeFailed(_) => StatusCode::BAD_GATEWAY,
@@ -105,6 +110,7 @@ impl ImgCdnError {
                 415 => StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 _ => StatusCode::BAD_GATEWAY,
             },
+            Self::ResourceBudgetExhausted => StatusCode::SERVICE_UNAVAILABLE,
             Self::Http(_) | Self::ImageProcessing(_) => StatusCode::BAD_GATEWAY,
             Self::Config(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -117,7 +123,9 @@ impl ImgCdnError {
             Self::InvalidUrl(_) => "Invalid image URL",
             Self::SsrfBlocked(_) | Self::RedirectBlocked(_) => "Forbidden image source",
             Self::UnsupportedMediaType(_) => "Unsupported image type",
-            Self::BodyTooLarge { .. } | Self::PixelLimitExceeded { .. } => "Image too large",
+            Self::BodyTooLarge { .. }
+            | Self::PixelLimitExceeded { .. }
+            | Self::AuthorizeStatus(413) => "Image too large",
             Self::AuthorizeStatus(401) => "Authentication required",
             Self::AuthorizeStatus(403) => "Forbidden image source",
             Self::AuthorizeStatus(404) => "Image not found",
@@ -128,6 +136,7 @@ impl ImgCdnError {
             Self::UpstreamStatus(404) => "Image not found",
             Self::UpstreamStatus(413) => "Image too large",
             Self::UpstreamStatus(415) => "Unsupported image type",
+            Self::ResourceBudgetExhausted => "Image service busy",
             Self::UpstreamStatus(_) | Self::Http(_) | Self::ImageProcessing(_) => {
                 "Image unavailable"
             }

@@ -136,6 +136,27 @@ assert.equal(explore.nodes[0].label, 'CAP 1');
 assert.equal(explore.edges.length, 1);
 assert.deepEqual(explore.edges[0], { s: 't:cap-1', p: 'teaches', o: 'c:cds' });
 
+// 6c. Off-heap pairwise cosine similarity near-duplicate detector
+const flatVecs = new Float32Array([1, 0, 0, 0.99, 0.141, 0, 0, 1, 0]);
+const dups = capNative.findNearDuplicates(flatVecs, 3, 0.95);
+assert.equal(dups.length, 1);
+assert.equal(dups[0].i, 0);
+assert.equal(dups[0].j, 1);
+assert.ok(dups[0].similarity > 0.98);
+
+// 6d. Off-heap bounded undirected BFS shortest path
+const bfsPath = capNative.findExploreBfsPath(
+  explore.nodes,
+  explore.edges,
+  't:cap-1',
+  'c:cds',
+  6,
+  ['tag', 'category']
+);
+assert.ok(bfsPath);
+assert.equal(bfsPath.vertices.length, 2);
+assert.equal(bfsPath.edges.length, 1);
+
 // 7. Micro-benchmark (5,000 calls across all 3 engines directly from Node.js!)
 const N = 5000;
 const tMem = performance.now();

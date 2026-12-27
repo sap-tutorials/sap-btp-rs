@@ -44,6 +44,15 @@ pub const DEFAULT_COHERENCE_POLL_INTERVAL_SECS: u64 = 5;
 /// Default HTTP webhook path for explicit cache invalidation.
 pub const DEFAULT_INVALIDATE_ENDPOINT: &str = "/_edge/invalidate";
 
+/// Default off-heap proxy response cache capacity (64 MiB).
+pub const DEFAULT_PROXY_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default per-rule proxy response cache TTL in seconds (60 seconds).
+pub const DEFAULT_PROXY_CACHE_TTL_SECS: u64 = 60;
+
+/// Default maximum single upstream response body size eligible for proxy caching (16 MiB).
+pub const DEFAULT_PROXY_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Top-level declarative configuration for the CAP data-plane edge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapEdgeConfig {
@@ -78,6 +87,14 @@ pub struct CapEdgeConfig {
     /// Optional native Rust `/content/media-access` public media authorization fast-path.
     #[serde(default)]
     pub media_access: Option<MediaAccessConfig>,
+
+    /// Declarative off-heap response cache rules for read-only public CAP upstream routes.
+    #[serde(default)]
+    pub proxy_cache: Vec<ProxyCacheRule>,
+
+    /// Maximum weighted byte capacity of the off-heap proxy response cache (default 64 MiB).
+    #[serde(default = "default_proxy_cache_max_bytes")]
+    pub proxy_cache_max_bytes: u64,
 }
 
 impl Default for CapEdgeConfig {
@@ -91,6 +108,8 @@ impl Default for CapEdgeConfig {
             rate_limits: Vec::new(),
             coherence: CoherenceConfig::default(),
             media_access: None,
+            proxy_cache: Vec::new(),
+            proxy_cache_max_bytes: DEFAULT_PROXY_CACHE_MAX_BYTES,
         }
     }
 }
@@ -129,6 +148,10 @@ impl CapEdgeConfig {
 
         if let Some(ma) = &self.media_access {
             ma.validate()?;
+        }
+
+        for rule in &self.proxy_cache {
+            rule.validate()?;
         }
 
         Ok(())
@@ -243,6 +266,12 @@ pub struct BlobRouteConfig {
     #[serde(default)]
     pub key_map: HashMap<String, String>,
 
+    /// Optional static prefix prepended to the extracted slug before querying HANA
+    /// (e.g. `"concept-"` for `/content/concepts/<slug>` -> `concept-<slug>` or
+    /// `"topic-"` for `/content/topics/<slug>` -> `topic-<slug>`). Ignored when `key_map` is used.
+    #[serde(default)]
+    pub key_prefix: Option<String>,
+
     /// When `true` (default), a HANA BLOB miss forwards the request cleanly to CAP `cds-serve`
     /// (preserving CAP's baked page-fallback snapshots, styled 404s, and slug-rename redirects).
     /// When `false`, a HANA BLOB miss returns `404 Not Found` directly from the Rust edge.
@@ -278,6 +307,7 @@ impl BlobRouteConfig {
             status_column: None,
             bypass_status_values: default_bypass_status_values(),
             key_map: HashMap::new(),
+            key_prefix: None,
             passthrough_on_miss: true,
         }
     }
@@ -312,6 +342,13 @@ impl BlobRouteConfig {
                     "invalid key_map entry ({route_key:?} => {slug:?}): route and slug must be non-empty and free of control characters"
                 )));
             }
+        }
+        if let Some(prefix) = &self.key_prefix
+            && prefix.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(CapEdgeError::Config(format!(
+                "blob route key_prefix contains forbidden control characters: {prefix:?}"
+            )));
         }
         self.validate_identifiers()
     }
@@ -499,6 +536,111 @@ impl RateLimitRule {
     }
 }
 
+/// Declarative off-heap response cache rule (`[[proxy_cache]]`) for read-only public
+/// CAP upstream `GET`/`HEAD` routes (e.g. `/content/nav`, `/api/ChatConfig`, `/api/alerts`,
+/// `/build/*`, `/graph/explore-data`, `/graph/neighborhood(`, `/content/image-source`).
+///
+/// Only `200 OK` responses without `Set-Cookie` and without `Cache-Control: private` or
+/// `no-store` are eligible for caching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyCacheRule {
+    /// Incoming URL path prefix (or exact path when `exact = true`), starting with `'/'`.
+    pub path_prefix: String,
+
+    /// When `true`, matches only the exact path (ignoring a single trailing slash); when `false`,
+    /// matches any path starting with `path_prefix`.
+    #[serde(default)]
+    pub exact: bool,
+
+    /// Cache entry time-to-live in seconds (default `60`).
+    #[serde(default = "default_proxy_cache_ttl_secs")]
+    pub ttl_secs: u64,
+
+    /// Include the raw URI query string in the cache key (default `true`).
+    #[serde(default = "default_true")]
+    pub include_query: bool,
+
+    /// Bypass cache and proxy directly to CAP when an `Authorization` header is present (default `true`).
+    #[serde(default = "default_true")]
+    pub bypass_when_authenticated: bool,
+
+    /// Bypass cache and proxy directly to CAP when a `Cookie` header is present (default `false`).
+    #[serde(default)]
+    pub bypass_on_cookie: bool,
+
+    /// Tie cache entries to the active coherence generation so `bump_generation()` /
+    /// `POST /_edge/invalidate` / HANA coherence poller flushes them immediately (default `true`).
+    #[serde(default = "default_true")]
+    pub coherence_invalidated: bool,
+
+    /// Gzip-compress eligible text/JSON/XML responses once off-heap when the upstream response
+    /// arrived uncompressed (default `true`). Set `false` for already-compressed binary routes
+    /// such as `image/*`.
+    #[serde(default = "default_true")]
+    pub compress: bool,
+
+    /// Maximum upstream response body size in bytes eligible for caching (default 16 MiB).
+    #[serde(default = "default_proxy_cache_max_entry_bytes")]
+    pub max_entry_bytes: usize,
+}
+
+impl ProxyCacheRule {
+    /// Construct a new [`ProxyCacheRule`] with safe defaults.
+    #[must_use]
+    pub fn new(path_prefix: impl Into<String>, ttl_secs: u64) -> Self {
+        Self {
+            path_prefix: path_prefix.into(),
+            exact: false,
+            ttl_secs,
+            include_query: true,
+            bypass_when_authenticated: true,
+            bypass_on_cookie: false,
+            coherence_invalidated: true,
+            compress: true,
+            max_entry_bytes: DEFAULT_PROXY_CACHE_MAX_ENTRY_BYTES,
+        }
+    }
+
+    /// Return `true` if `path` matches this rule.
+    #[must_use]
+    pub fn matches_path(&self, path: &str) -> bool {
+        if self.exact {
+            let p = path.trim_end_matches('/');
+            let target = self.path_prefix.trim_end_matches('/');
+            if target.is_empty() {
+                path == "/"
+            } else {
+                p == target
+            }
+        } else {
+            path.starts_with(&self.path_prefix)
+        }
+    }
+
+    /// Validate path prefix, TTL, and entry size ceiling.
+    pub fn validate(&self) -> Result<()> {
+        if !self.path_prefix.starts_with('/') {
+            return Err(CapEdgeError::Config(format!(
+                "proxy_cache path_prefix must start with '/': {:?}",
+                self.path_prefix
+            )));
+        }
+        if self.ttl_secs == 0 {
+            return Err(CapEdgeError::Config(format!(
+                "proxy_cache ttl_secs must be > 0 for {:?}",
+                self.path_prefix
+            )));
+        }
+        if self.max_entry_bytes == 0 {
+            return Err(CapEdgeError::Config(format!(
+                "proxy_cache max_entry_bytes must be > 0 for {:?}",
+                self.path_prefix
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Cross-instance cache-generation coherence configuration (`[coherence]`).
 ///
 /// Mirrors `tutorials-ims` `content-cache-coherence.js` (`#1621`): polls a shared
@@ -678,6 +820,18 @@ const fn default_coherence_poll_interval_secs() -> u64 {
 
 fn default_invalidate_endpoint() -> Option<String> {
     Some(DEFAULT_INVALIDATE_ENDPOINT.to_string())
+}
+
+const fn default_proxy_cache_max_bytes() -> u64 {
+    DEFAULT_PROXY_CACHE_MAX_BYTES
+}
+
+const fn default_proxy_cache_ttl_secs() -> u64 {
+    DEFAULT_PROXY_CACHE_TTL_SECS
+}
+
+const fn default_proxy_cache_max_entry_bytes() -> usize {
+    DEFAULT_PROXY_CACHE_MAX_ENTRY_BYTES
 }
 
 /// Canonicalize a relative route identically to `packages/core/page-key-map.js#canonicalizeRoute`:

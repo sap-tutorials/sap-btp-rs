@@ -220,6 +220,17 @@ export interface ExploreGraphOutput {
   droppedBindings: number;
 }
 
+export interface NearDuplicatePair {
+  i: number;
+  j: number;
+  similarity: number;
+}
+
+export interface ExploreBfsPath {
+  vertices: ExploreGraphNode[];
+  edges: ExploreGraphEdge[];
+}
+
 /** Off-heap symmetric co-completion pair aggregator with per-source top-N cap. */
 export function aggregateCoCompletions(
   records: CoCompletionRecord[],
@@ -248,3 +259,26 @@ export function parseSparqlExploreGraph(
   iriPrefix: string,
   iriSegments: ExploreIriSegment[]
 ): ExploreGraphOutput;
+
+/**
+ * Off-heap SIMD-friendly pairwise cosine similarity scan over a flat contiguous
+ * `Float32Array` of `n` vectors of length `dim`.
+ */
+export function findNearDuplicates(
+  flatVectors: Float32Array,
+  dim: number,
+  threshold: number
+): NearDuplicatePair[];
+
+/**
+ * Off-heap bounded undirected BFS shortest-path over an explore graph using dense
+ * `u32` adjacency arrays.
+ */
+export function findExploreBfsPath(
+  nodes: ExploreGraphNode[],
+  edges: ExploreGraphEdge[],
+  fromId: string,
+  toId: string,
+  maxDepth?: number,
+  skipTransitTypes?: string[]
+): ExploreBfsPath | null;

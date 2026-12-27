@@ -24,11 +24,13 @@ pub mod sparql;
 pub mod sql;
 
 pub use compute::{
-    CoCompletionRow, DEFAULT_CO_COMPLETION_TOP_N, DEFAULT_MAX_CHUNK_CHARS,
-    DEFAULT_PAGERANK_DAMPING, DEFAULT_PAGERANK_MAX_ITERATIONS, DEFAULT_PAGERANK_TOLERANCE,
-    ExploreGraphEdge, ExploreGraphNode, ExploreGraphOutput, ExploreIriSegment, PageRankConfig,
-    PageRankOutput, StepTextRecord, VertexRank, WccAssignment, WccOutput, aggregate_co_completions,
-    compute_pagerank, compute_wcc, extract_step_text, parse_sparql_explore_graph,
+    CoCompletionRow, DEFAULT_CO_COMPLETION_TOP_N, DEFAULT_EXPLORE_BFS_MAX_DEPTH,
+    DEFAULT_MAX_CHUNK_CHARS, DEFAULT_PAGERANK_DAMPING, DEFAULT_PAGERANK_MAX_ITERATIONS,
+    DEFAULT_PAGERANK_TOLERANCE, ExploreBfsPath, ExploreGraphEdge, ExploreGraphNode,
+    ExploreGraphOutput, ExploreIriSegment, NearDuplicatePair, PageRankConfig, PageRankOutput,
+    StepTextRecord, VertexRank, WccAssignment, WccOutput, aggregate_co_completions,
+    compute_pagerank, compute_wcc, extract_step_text, find_explore_bfs_path, find_near_duplicates,
+    parse_sparql_explore_graph,
 };
 
 pub use memory::{

@@ -1648,6 +1648,287 @@ pub fn parse_sparql_explore_graph(
     }
 }
 
+// =============================================================================
+// Off-heap pairwise cosine similarity near-duplicate detector
+// =============================================================================
+
+/// A pair of vector indices `(i, j)` with `i < j` whose cosine similarity strictly
+/// exceeded `threshold` in [`find_near_duplicates`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NearDuplicatePair {
+    /// Index of the first vector in the input flat buffer (`0 <= i < j < n`).
+    pub i: u32,
+    /// Index of the second vector in the input flat buffer.
+    pub j: u32,
+    /// Cosine similarity in `[-1.0, 1.0]`.
+    pub similarity: f64,
+}
+
+/// Pairwise near-duplicate cosine similarity scan over a flat contiguous `f32` matrix
+/// of `n` vectors of dimension `dim` (`flat_vectors.len() == n * dim`).
+///
+/// Mirrors `packages/kg/kg-similarity.js#findNearDuplicates`:
+/// - Pre-normalizes every non-zero vector to unit L2 length in a contiguous off-heap
+///   `Vec<f32>` so inner-loop cosine similarity reduces to a pure SIMD-auto-vectorizable
+///   dot product (`sum(a[k] * b[k])`).
+/// - Zero-norm vectors yield similarity `0.0` (never matched against any positive threshold).
+/// - Emits all unordered pairs `(i, j)` with `i < j` and `sim > threshold`, sorted
+///   deterministically by `(similarity DESC, i ASC, j ASC)`.
+#[must_use]
+pub fn find_near_duplicates(
+    flat_vectors: &[f32],
+    dim: usize,
+    threshold: f64,
+) -> Vec<NearDuplicatePair> {
+    if dim == 0 || flat_vectors.len() < dim * 2 || !flat_vectors.len().is_multiple_of(dim) {
+        return Vec::new();
+    }
+    let n = flat_vectors.len() / dim;
+    if n < 2 {
+        return Vec::new();
+    }
+
+    // Pre-normalize all vectors into contiguous L2-unit slices.
+    let mut normalized = vec![0.0f32; flat_vectors.len()];
+    let mut valid = vec![false; n];
+
+    for idx in 0..n {
+        let src = &flat_vectors[idx * dim..(idx + 1) * dim];
+        let mut norm_sq = 0.0f64;
+        for &v in src {
+            let vf = f64::from(v);
+            norm_sq += vf * vf;
+        }
+        if norm_sq > 0.0 && norm_sq.is_finite() {
+            let inv_norm = (1.0 / norm_sq.sqrt()) as f32;
+            let dst = &mut normalized[idx * dim..(idx + 1) * dim];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = s * inv_norm;
+            }
+            valid[idx] = true;
+        }
+    }
+
+    let threshold_f32 = threshold as f32;
+    let mut out: Vec<NearDuplicatePair> = Vec::new();
+
+    for i in 0..n {
+        if !valid[i] {
+            continue;
+        }
+        let a = &normalized[i * dim..(i + 1) * dim];
+        for j in (i + 1)..n {
+            if !valid[j] {
+                continue;
+            }
+            let b = &normalized[j * dim..(j + 1) * dim];
+            // 4-way accumulator split encourages LLVM SIMD FMA auto-vectorization.
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            let mut acc2 = 0.0f32;
+            let mut acc3 = 0.0f32;
+            let chunks = dim / 4;
+            let base_end = chunks * 4;
+            for c in 0..chunks {
+                let k = c * 4;
+                acc0 += a[k] * b[k];
+                acc1 += a[k + 1] * b[k + 1];
+                acc2 += a[k + 2] * b[k + 2];
+                acc3 += a[k + 3] * b[k + 3];
+            }
+            let mut dot = (acc0 + acc1) + (acc2 + acc3);
+            for k in base_end..dim {
+                dot += a[k] * b[k];
+            }
+            // Fast pre-filter in f32 (with small margin for rounding), then confirm in f64
+            // against the original vectors' exact dot/norm only for hits above threshold.
+            if dot > threshold_f32 - 1e-4 {
+                let raw_a = &flat_vectors[i * dim..(i + 1) * dim];
+                let raw_b = &flat_vectors[j * dim..(j + 1) * dim];
+                let mut d64 = 0.0f64;
+                let mut na64 = 0.0f64;
+                let mut nb64 = 0.0f64;
+                for (&x, &y) in raw_a.iter().zip(raw_b.iter()) {
+                    let xf = f64::from(x);
+                    let yf = f64::from(y);
+                    d64 += xf * yf;
+                    na64 += xf * xf;
+                    nb64 += yf * yf;
+                }
+                let denom = na64.sqrt() * nb64.sqrt();
+                let sim = if denom == 0.0 { 0.0 } else { d64 / denom };
+                if sim > threshold {
+                    out.push(NearDuplicatePair {
+                        i: u32::try_from(i).unwrap_or(u32::MAX),
+                        j: u32::try_from(j).unwrap_or(u32::MAX),
+                        similarity: sim,
+                    });
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.similarity
+            .partial_cmp(&a.similarity)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.i.cmp(&b.i))
+            .then_with(|| a.j.cmp(&b.j))
+    });
+    out
+}
+
+// =============================================================================
+// Off-heap bounded undirected BFS shortest-path over Explore Graph
+// =============================================================================
+
+/// Connected shortest path returned by [`find_explore_bfs_path`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreBfsPath {
+    /// Ordered vertices from `from_id` to `to_id` inclusive.
+    pub vertices: Vec<ExploreGraphNode>,
+    /// Ordered connecting edges between consecutive vertices.
+    pub edges: Vec<ExploreGraphEdge>,
+}
+
+/// Default maximum BFS hop depth (matches `MAX_BFS_DEPTH` in `srv/lib/graph-path-route.js`).
+pub const DEFAULT_EXPLORE_BFS_MAX_DEPTH: usize = 6;
+
+/// Bounded undirected BFS shortest-path over an explore graph (`nodes` + `edges`) using
+/// dense `u32` adjacency arrays off the Node.js V8 heap.
+///
+/// Mirrors `srv/lib/graph-path-route.js#findBfsPath`:
+/// - Resolves `from_id` and `to_id` by exact match first, falling back to ASCII lowercase.
+/// - Returns `None` when either endpoint is missing, endpoints are identical, or no walk
+///   exists within `max_depth` hops.
+/// - Skips intermediate vertices whose `entity_type` is in `skip_transit_types` (e.g.
+///   `["tag", "category"]`), while still allowing those types as explicit endpoints.
+#[must_use]
+pub fn find_explore_bfs_path(
+    nodes: &[ExploreGraphNode],
+    edges: &[ExploreGraphEdge],
+    from_id: &str,
+    to_id: &str,
+    max_depth: usize,
+    skip_transit_types: &[&str],
+) -> Option<ExploreBfsPath> {
+    if nodes.is_empty() || edges.is_empty() || from_id.is_empty() || to_id.is_empty() {
+        return None;
+    }
+    let depth_limit = if max_depth == 0 {
+        DEFAULT_EXPLORE_BFS_MAX_DEPTH
+    } else {
+        max_depth
+    };
+
+    let mut idx_by_id: HashMap<&str, u32> = HashMap::with_capacity(nodes.len());
+    let mut idx_by_lower: HashMap<String, u32> = HashMap::with_capacity(nodes.len());
+    for (idx, n) in nodes.iter().enumerate() {
+        let Ok(u) = u32::try_from(idx) else {
+            continue;
+        };
+        idx_by_id.insert(n.id.as_str(), u);
+        idx_by_lower.entry(n.id.to_ascii_lowercase()).or_insert(u);
+    }
+
+    let start = idx_by_id
+        .get(from_id)
+        .copied()
+        .or_else(|| idx_by_lower.get(&from_id.to_ascii_lowercase()).copied())?;
+    let end = idx_by_id
+        .get(to_id)
+        .copied()
+        .or_else(|| idx_by_lower.get(&to_id.to_ascii_lowercase()).copied())?;
+
+    if start == end {
+        return None;
+    }
+
+    let mut adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
+    for (e_idx, e) in edges.iter().enumerate() {
+        let (Some(&u), Some(&v), Ok(ei)) = (
+            idx_by_id.get(e.s.as_str()),
+            idx_by_id.get(e.o.as_str()),
+            u32::try_from(e_idx),
+        ) else {
+            continue;
+        };
+        adj[u as usize].push((v, ei));
+        adj[v as usize].push((u, ei));
+    }
+
+    let is_transit_hub: Vec<bool> = nodes
+        .iter()
+        .map(|n| skip_transit_types.contains(&n.entity_type.as_str()))
+        .collect();
+
+    let mut visited = vec![false; nodes.len()];
+    // parent[node] = (prev_node, edge_idx)
+    let mut parent: Vec<Option<(u32, u32)>> = vec![None; nodes.len()];
+    let mut queue: Vec<(u32, usize)> = Vec::with_capacity(256);
+
+    visited[start as usize] = true;
+    queue.push((start, 0));
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (cur, depth) = queue[head];
+        head += 1;
+        if depth >= depth_limit {
+            continue;
+        }
+        for &(nb, edge_idx) in &adj[cur as usize] {
+            if visited[nb as usize] {
+                continue;
+            }
+            if nb != end && is_transit_hub[nb as usize] {
+                continue;
+            }
+            visited[nb as usize] = true;
+            parent[nb as usize] = Some((cur, edge_idx));
+            if nb == end {
+                let mut rev_verts: Vec<u32> = vec![end];
+                let mut rev_edges: Vec<u32> = Vec::new();
+                let mut walk = end;
+                while let Some((prev, ei)) = parent[walk as usize] {
+                    rev_edges.push(ei);
+                    rev_verts.push(prev);
+                    walk = prev;
+                }
+                rev_verts.reverse();
+                rev_edges.reverse();
+                let path_vertices = rev_verts
+                    .into_iter()
+                    .map(|vi| {
+                        let n = &nodes[vi as usize];
+                        ExploreGraphNode {
+                            id: n.id.clone(),
+                            entity_type: n.entity_type.clone(),
+                            slug: n.slug.clone(),
+                            label: if n.label.is_empty() {
+                                n.slug.clone()
+                            } else {
+                                n.label.clone()
+                            },
+                        }
+                    })
+                    .collect();
+                let path_edges = rev_edges
+                    .into_iter()
+                    .map(|ei| edges[ei as usize].clone())
+                    .collect();
+                return Some(ExploreBfsPath {
+                    vertices: path_vertices,
+                    edges: path_edges,
+                });
+            }
+            queue.push((nb, depth + 1));
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -2297,5 +2578,109 @@ mod tests {
         assert!(!by_id.contains_key("t:orphan"));
         assert_eq!(by_id["c:c1"].label, "Authoritative Concept Name");
         assert_eq!(by_id["t:t1"].label, "Tutorial One Title");
+    }
+
+    // -------------------------------------------------------------------------
+    // find_near_duplicates
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn find_near_duplicates_detects_sorted_pairs_and_handles_zero_vectors() {
+        // 4 vectors of dim=3:
+        // v0 = [1, 0, 0]
+        // v1 = [0.99, 0.141, 0]  (~0.990 similarity with v0)
+        // v2 = [0, 0, 0]         (zero vector -> ignored)
+        // v3 = [1, 0.01, 0]      (~0.99995 similarity with v0, ~0.9914 with v1)
+        let flat = vec![
+            1.0f32, 0.0, 0.0, 0.99, 0.141, 0.0, 0.0, 0.0, 0.0, 1.0, 0.01, 0.0,
+        ];
+        let pairs = find_near_duplicates(&flat, 3, 0.98);
+        assert_eq!(pairs.len(), 3);
+        // Sorted by similarity DESC: (0, 3) > (1, 3) > (0, 1)
+        assert_eq!((pairs[0].i, pairs[0].j), (0, 3));
+        assert!(pairs[0].similarity > 0.9999);
+        assert_eq!((pairs[1].i, pairs[1].j), (1, 3));
+        assert_eq!((pairs[2].i, pairs[2].j), (0, 1));
+
+        // Invalid / empty inputs fail open with empty vec.
+        assert!(find_near_duplicates(&[], 3, 0.9).is_empty());
+        assert!(find_near_duplicates(&flat, 0, 0.9).is_empty());
+        assert!(find_near_duplicates(&flat[..5], 3, 0.9).is_empty());
+    }
+
+    // -------------------------------------------------------------------------
+    // find_explore_bfs_path
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn find_explore_bfs_path_skips_transit_hubs_and_finds_shortest_walk() {
+        let nodes = vec![
+            ExploreGraphNode {
+                id: "t:a".into(),
+                entity_type: "tutorial".into(),
+                slug: "a".into(),
+                label: "Tutorial A".into(),
+            },
+            ExploreGraphNode {
+                id: "x:btp".into(),
+                entity_type: "tag".into(),
+                slug: "btp".into(),
+                label: "BTP Tag".into(),
+            },
+            ExploreGraphNode {
+                id: "c:cds".into(),
+                entity_type: "concept".into(),
+                slug: "cds".into(),
+                label: "CDS".into(),
+            },
+            ExploreGraphNode {
+                id: "t:b".into(),
+                entity_type: "tutorial".into(),
+                slug: "b".into(),
+                label: "Tutorial B".into(),
+            },
+        ];
+        let edges = vec![
+            // Shortcut through tag hub (must be skipped when tag is intermediate)
+            ExploreGraphEdge {
+                s: "t:a".into(),
+                p: "taggedWith".into(),
+                o: "x:btp".into(),
+            },
+            ExploreGraphEdge {
+                s: "t:b".into(),
+                p: "taggedWith".into(),
+                o: "x:btp".into(),
+            },
+            // Real semantic path through concept c:cds
+            ExploreGraphEdge {
+                s: "t:a".into(),
+                p: "teaches".into(),
+                o: "c:cds".into(),
+            },
+            ExploreGraphEdge {
+                s: "t:b".into(),
+                p: "requires".into(),
+                o: "c:cds".into(),
+            },
+        ];
+
+        // Case-insensitive lookup + skips tag transit hub -> routes through c:cds
+        let path = find_explore_bfs_path(&nodes, &edges, "T:A", "t:b", 6, &["tag", "category"])
+            .expect("path exists");
+        let ids: Vec<&str> = path.vertices.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["t:a", "c:cds", "t:b"]);
+        assert_eq!(path.edges.len(), 2);
+
+        // Tag IS allowed when explicitly requested as an endpoint
+        let to_tag = find_explore_bfs_path(&nodes, &edges, "t:a", "x:btp", 6, &["tag", "category"])
+            .expect("endpoint tag allowed");
+        assert_eq!(to_tag.vertices.len(), 2);
+        assert_eq!(to_tag.vertices[1].id, "x:btp");
+
+        // Respects max_depth=1 (no 1-hop path from t:a to t:b)
+        assert!(find_explore_bfs_path(&nodes, &edges, "t:a", "t:b", 1, &["tag"]).is_none());
+        // Same endpoint returns None
+        assert!(find_explore_bfs_path(&nodes, &edges, "t:a", "t:a", 6, &["tag"]).is_none());
     }
 }

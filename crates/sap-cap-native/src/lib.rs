@@ -9,15 +9,17 @@
 
 use std::collections::HashSet;
 
-use napi::bindgen_prelude::Buffer;
+use napi::bindgen_prelude::{Buffer, Float32Array};
 use napi_derive::napi;
 use sap_cap_guardrails::{
-    DEFAULT_DUPLICATE_THRESHOLD, ExploreIriSegment, GuardrailCategory, MemoryGuardConfig,
-    PageRankConfig, SparqlGuardConfig, SparqlQueryKind, SqlGuardConfig,
-    aggregate_co_completions as core_aggregate_co_completions,
+    DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_EXPLORE_BFS_MAX_DEPTH, ExploreGraphEdge, ExploreGraphNode,
+    ExploreIriSegment, GuardrailCategory, MemoryGuardConfig, PageRankConfig, SparqlGuardConfig,
+    SparqlQueryKind, SqlGuardConfig, aggregate_co_completions as core_aggregate_co_completions,
     compute_memory_hash as core_compute_memory_hash, compute_pagerank as core_compute_pagerank,
     compute_wcc as core_compute_wcc, extract_step_text as core_extract_step_text,
-    is_duplicate_of_any, jaccard_similarity as core_jaccard_similarity,
+    find_explore_bfs_path as core_find_explore_bfs_path,
+    find_near_duplicates as core_find_near_duplicates, is_duplicate_of_any,
+    jaccard_similarity as core_jaccard_similarity,
     parse_sparql_explore_graph as core_parse_sparql_explore_graph,
     sanitize_memory_text as core_sanitize_memory_text, validate_memory,
     validate_readonly_sparql as core_validate_readonly_sparql,
@@ -469,6 +471,28 @@ pub struct ExploreGraphOutputJs {
     pub dropped_bindings: u32,
 }
 
+/// Pairwise near-duplicate vector index pair returned by [`find_near_duplicates`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct NearDuplicatePairJs {
+    /// Index of the first vector (`0 <= i < j < n`).
+    pub i: u32,
+    /// Index of the second vector.
+    pub j: u32,
+    /// Cosine similarity in `[-1.0, 1.0]`.
+    pub similarity: f64,
+}
+
+/// Connected shortest path returned by [`find_explore_bfs_path`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ExploreBfsPathJs {
+    /// Ordered vertices from `fromId` to `toId` inclusive.
+    pub vertices: Vec<ExploreGraphNodeJs>,
+    /// Ordered connecting edges between consecutive vertices.
+    pub edges: Vec<ExploreGraphEdgeJs>,
+}
+
 /// Aggregate tutorial co-completion pairs off-heap using dense `u32` IDs and flat `u64` pair keys.
 #[napi]
 pub fn aggregate_co_completions(
@@ -597,6 +621,87 @@ pub fn parse_sparql_explore_graph(
             .collect(),
         dropped_bindings: out.dropped_bindings,
     }
+}
+
+/// Off-heap SIMD-friendly pairwise cosine similarity scan over a flat contiguous `Float32Array`
+/// of `n` vectors of length `dim`.
+#[napi]
+pub fn find_near_duplicates(
+    flat_vectors: Float32Array,
+    dim: u32,
+    threshold: f64,
+) -> Vec<NearDuplicatePairJs> {
+    core_find_near_duplicates(flat_vectors.as_ref(), dim as usize, threshold)
+        .into_iter()
+        .map(|p| NearDuplicatePairJs {
+            i: p.i,
+            j: p.j,
+            similarity: p.similarity,
+        })
+        .collect()
+}
+
+/// Off-heap bounded undirected BFS shortest-path over an explore graph using dense `u32` adjacency.
+#[napi]
+pub fn find_explore_bfs_path(
+    nodes: Vec<ExploreGraphNodeJs>,
+    edges: Vec<ExploreGraphEdgeJs>,
+    from_id: String,
+    to_id: String,
+    max_depth: Option<u32>,
+    skip_transit_types: Option<Vec<String>>,
+) -> Option<ExploreBfsPathJs> {
+    let core_nodes: Vec<ExploreGraphNode> = nodes
+        .into_iter()
+        .map(|n| ExploreGraphNode {
+            id: n.id,
+            entity_type: n.entity_type,
+            slug: n.slug,
+            label: n.label,
+        })
+        .collect();
+    let core_edges: Vec<ExploreGraphEdge> = edges
+        .into_iter()
+        .map(|e| ExploreGraphEdge {
+            s: e.s,
+            p: e.p,
+            o: e.o,
+        })
+        .collect();
+    let skip_owned =
+        skip_transit_types.unwrap_or_else(|| vec!["tag".to_string(), "category".to_string()]);
+    let skip_refs: Vec<&str> = skip_owned.iter().map(String::as_str).collect();
+    let depth = max_depth.map_or(DEFAULT_EXPLORE_BFS_MAX_DEPTH, |d| d as usize);
+
+    core_find_explore_bfs_path(
+        &core_nodes,
+        &core_edges,
+        &from_id,
+        &to_id,
+        depth,
+        &skip_refs,
+    )
+    .map(|path| ExploreBfsPathJs {
+        vertices: path
+            .vertices
+            .into_iter()
+            .map(|n| ExploreGraphNodeJs {
+                id: n.id,
+                entity_type: n.entity_type,
+                slug: n.slug,
+                label: n.label,
+            })
+            .collect(),
+        edges: path
+            .edges
+            .into_iter()
+            .map(|e| ExploreGraphEdgeJs {
+                s: e.s,
+                p: e.p,
+                o: e.o,
+            })
+            .collect(),
+    })
 }
 
 #[cfg(test)]

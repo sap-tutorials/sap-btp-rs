@@ -1,18 +1,20 @@
 //! Zero-gunzip BLOB fast-path, off-heap `moka` coherence cache, pre-V8 load shedding,
 //! and unified Axum router composition.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::response::Response;
 use bytes::Bytes;
+use flate2::Compression;
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
 use moka::future::Cache;
@@ -21,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::blob_store::{BlobLookup, BlobStore, StoredBlob};
-use crate::config::{BlobRouteConfig, CapEdgeConfig};
+use crate::config::{BlobRouteConfig, CapEdgeConfig, ProxyCacheRule};
 use crate::error::{CapEdgeError, Result};
 use crate::media_access::{
     DEFAULT_MEDIA_ACCESS_CACHE_MAX_ENTRIES, DEFAULT_MEDIA_ACCESS_CACHE_TTL_SECS, MediaAccessConfig,
@@ -38,6 +40,9 @@ pub const HEADER_CONTENT_SOURCE: &str = "x-content-source";
 /// Value of `X-Content-Source` when served directly from the off-heap `moka` cache.
 pub const SOURCE_EDGE_CACHE: &str = "rust-edge-cache";
 
+/// Value of `X-Content-Source` when served from the off-heap `[[proxy_cache]]`.
+pub const SOURCE_PROXY_CACHE: &str = "rust-edge-proxy-cache";
+
 /// Safety ceiling on gunzipped BLOB output size (64 MiB) to guard against malformed payloads.
 const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -49,6 +54,24 @@ struct CacheKey {
     generation: u64,
     route_index: usize,
     key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProxyCacheKey {
+    generation: u64,
+    rule_index: usize,
+    uri_key: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedProxyResponse {
+    content_type: Option<HeaderValue>,
+    cache_control: Option<HeaderValue>,
+    etag: Option<String>,
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
+    body: Bytes,
+    is_gzipped: bool,
+    expires_at: Instant,
 }
 
 #[derive(Debug)]
@@ -96,8 +119,11 @@ struct CapEdgeInner {
     config: CapEdgeConfig,
     /// Routes sorted by descending `path_prefix` length while preserving original `route_index`.
     routes_by_specificity: Vec<(usize, BlobRouteConfig)>,
+    /// Proxy cache rules sorted by exact-first, then descending `path_prefix` length.
+    proxy_cache_rules_by_specificity: Vec<(usize, ProxyCacheRule)>,
     blob_store: Option<Arc<dyn BlobStore>>,
     cache: Cache<CacheKey, StoredBlob>,
+    proxy_cache: Cache<ProxyCacheKey, CachedProxyResponse>,
     media_access_store: Option<Arc<dyn MediaAccessStore>>,
     media_access_cache: Cache<(u64, String), MediaAccessDecision>,
     generation: Arc<AtomicU64>,
@@ -135,6 +161,27 @@ impl CapEdge {
             config.blob_routes.iter().cloned().enumerate().collect();
         routes_by_specificity.sort_by_key(|a| std::cmp::Reverse(a.1.path_prefix.len()));
 
+        let mut proxy_cache_rules_by_specificity: Vec<(usize, ProxyCacheRule)> =
+            config.proxy_cache.iter().cloned().enumerate().collect();
+        proxy_cache_rules_by_specificity
+            .sort_by_key(|a| (!a.1.exact, std::cmp::Reverse(a.1.path_prefix.len())));
+
+        let max_proxy_ttl_secs = config
+            .proxy_cache
+            .iter()
+            .map(|r| r.ttl_secs)
+            .max()
+            .unwrap_or(60);
+
+        let proxy_cache = Cache::builder()
+            .max_capacity(config.proxy_cache_max_bytes)
+            .weigher(|_key: &ProxyCacheKey, value: &CachedProxyResponse| -> u32 {
+                let weight = value.body.len().saturating_add(128);
+                u32::try_from(weight).unwrap_or(u32::MAX)
+            })
+            .time_to_live(Duration::from_secs(max_proxy_ttl_secs))
+            .build();
+
         let cache = Cache::builder()
             .max_capacity(config.cache_max_bytes)
             .weigher(|_key: &CacheKey, value: &StoredBlob| -> u32 {
@@ -170,8 +217,10 @@ impl CapEdge {
             inner: Arc::new(CapEdgeInner {
                 config,
                 routes_by_specificity,
+                proxy_cache_rules_by_specificity,
                 blob_store,
                 cache,
+                proxy_cache,
                 media_access_store: None,
                 media_access_cache,
                 generation: Arc::new(AtomicU64::new(1)),
@@ -211,8 +260,13 @@ impl CapEdge {
             inner: Arc::new(CapEdgeInner {
                 config: self.inner.config.clone(),
                 routes_by_specificity: self.inner.routes_by_specificity.clone(),
+                proxy_cache_rules_by_specificity: self
+                    .inner
+                    .proxy_cache_rules_by_specificity
+                    .clone(),
                 blob_store: self.inner.blob_store.clone(),
                 cache: self.inner.cache.clone(),
+                proxy_cache: self.inner.proxy_cache.clone(),
                 media_access_store: self.inner.media_access_store.clone(),
                 media_access_cache: self.inner.media_access_cache.clone(),
                 generation: Arc::clone(&self.inner.generation),
@@ -232,8 +286,13 @@ impl CapEdge {
             inner: Arc::new(CapEdgeInner {
                 config: self.inner.config.clone(),
                 routes_by_specificity: self.inner.routes_by_specificity.clone(),
+                proxy_cache_rules_by_specificity: self
+                    .inner
+                    .proxy_cache_rules_by_specificity
+                    .clone(),
                 blob_store: self.inner.blob_store.clone(),
                 cache: self.inner.cache.clone(),
+                proxy_cache: self.inner.proxy_cache.clone(),
                 media_access_store: Some(store),
                 media_access_cache: self.inner.media_access_cache.clone(),
                 generation: Arc::clone(&self.inner.generation),
@@ -256,8 +315,13 @@ impl CapEdge {
             inner: Arc::new(CapEdgeInner {
                 config: self.inner.config.clone(),
                 routes_by_specificity: self.inner.routes_by_specificity.clone(),
+                proxy_cache_rules_by_specificity: self
+                    .inner
+                    .proxy_cache_rules_by_specificity
+                    .clone(),
                 blob_store: self.inner.blob_store.clone(),
                 cache: self.inner.cache.clone(),
+                proxy_cache: self.inner.proxy_cache.clone(),
                 media_access_store: self.inner.media_access_store.clone(),
                 media_access_cache: self.inner.media_access_cache.clone(),
                 generation: Arc::clone(&self.inner.generation),
@@ -283,6 +347,7 @@ impl CapEdge {
     pub fn bump_generation(&self) -> u64 {
         let next = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.inner.cache.invalidate_all();
+        self.inner.proxy_cache.invalidate_all();
         self.inner.media_access_cache.invalidate_all();
         tracing::info!(generation = next, "bumped CAP edge BLOB cache generation");
         next
@@ -292,13 +357,23 @@ impl CapEdge {
     pub async fn invalidate(&self, key: &str) {
         let generation = self.generation();
         let canonical = key.to_ascii_lowercase();
-        for (route_index, _) in &self.inner.routes_by_specificity {
+        for (route_index, route) in &self.inner.routes_by_specificity {
             let cache_key = CacheKey {
                 generation,
                 route_index: *route_index,
                 key: canonical.clone(),
             };
             self.inner.cache.invalidate(&cache_key).await;
+            if let Some(prefix) = &route.key_prefix
+                && !canonical.starts_with(prefix.as_str())
+            {
+                let prefixed = CacheKey {
+                    generation,
+                    route_index: *route_index,
+                    key: format!("{prefix}{canonical}"),
+                };
+                self.inner.cache.invalidate(&prefixed).await;
+            }
             if canonical != key {
                 let raw_cache_key = CacheKey {
                     generation,
@@ -448,6 +523,15 @@ impl CapEdge {
         None
     }
 
+    fn match_proxy_cache_rule(&self, path: &str) -> Option<(usize, ProxyCacheRule)> {
+        for (rule_index, rule) in &self.inner.proxy_cache_rules_by_specificity {
+            if rule.matches_path(path) {
+                return Some((*rule_index, rule.clone()));
+            }
+        }
+        None
+    }
+
     async fn handle_invalidate_request(&self, req: Request, peer_ip: Option<IpAddr>) -> Response {
         // Enforce constant-time bearer token check (when configured) OR direct loopback-only IP check.
         if let Some(expected_token) = &self.inner.invalidate_token {
@@ -581,11 +665,22 @@ impl CapEdge {
         }
 
         // 3. Off-heap cache lookup with single-flight coalescing + pre-V8 semaphore load shedding.
+        //    Apply optional static `key_prefix` (e.g. "concept-" or "topic-") for direct slug routes
+        //    while keeping `raw_key` for response header `{key}` templates.
+        let lookup_key = if route.key_map.is_empty()
+            && let Some(prefix) = &route.key_prefix
+            && !prefix.is_empty()
+        {
+            format!("{prefix}{raw_key}")
+        } else {
+            raw_key.clone()
+        };
+
         let generation = self.generation();
         let cache_key = CacheKey {
             generation,
             route_index,
-            key: raw_key.clone(),
+            key: lookup_key.clone(),
         };
 
         let (blob, source_header): (StoredBlob, &'static str) = if let Some(cached) =
@@ -595,7 +690,7 @@ impl CapEdge {
         } else {
             let sem = Arc::clone(&self.inner.db_semaphore);
             let fetch_route = route.clone();
-            let fetch_key = raw_key.clone();
+            let fetch_key = lookup_key.clone();
             let fetch_store = Arc::clone(&store);
 
             let result = self
@@ -729,6 +824,172 @@ impl CapEdge {
             is_head,
         )
     }
+
+    async fn serve_proxy_cache_route(
+        &self,
+        mut req: Request,
+        peer_ip: Option<IpAddr>,
+        rule_index: usize,
+        rule: ProxyCacheRule,
+    ) -> Response {
+        // Bypass cache for authenticated callers when configured.
+        if rule.bypass_when_authenticated && req.headers().contains_key(header::AUTHORIZATION) {
+            return self.inner.proxy.forward(req, peer_ip).await;
+        }
+        if rule.bypass_on_cookie && req.headers().contains_key(header::COOKIE) {
+            return self.inner.proxy.forward(req, peer_ip).await;
+        }
+
+        let is_head = *req.method() == Method::HEAD;
+        let client_accepts_gzip = accepts_gzip(req.headers());
+        let uri_key = if rule.include_query {
+            req.uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| req.uri().path().to_string())
+        } else {
+            req.uri().path().to_string()
+        };
+
+        let generation = if rule.coherence_invalidated {
+            self.generation()
+        } else {
+            0
+        };
+        let cache_key = ProxyCacheKey {
+            generation,
+            rule_index,
+            uri_key,
+        };
+
+        // 1. Fast-path cache hit (honoring per-rule expires_at).
+        if let Some(entry) = self.inner.proxy_cache.get(&cache_key).await {
+            if entry.expires_at > Instant::now() {
+                if let Some(etag_raw) = entry.etag.as_deref()
+                    && if_none_match_matches(req.headers(), etag_raw.trim_matches('"'))
+                {
+                    return build_proxy_not_modified_response(&entry, SOURCE_PROXY_CACHE);
+                }
+                return build_proxy_cached_response(
+                    &entry,
+                    client_accepts_gzip,
+                    is_head,
+                    SOURCE_PROXY_CACHE,
+                )
+                .await;
+            }
+            self.inner.proxy_cache.invalidate(&cache_key).await;
+        }
+
+        // Do not populate cache from HEAD requests (which carry empty bodies).
+        if is_head {
+            return self.inner.proxy.forward(req, peer_ip).await;
+        }
+
+        // 2. Cache miss: request gzip (or plain) from upstream so we never receive unsupported
+        //    encodings like brotli that we can't serve to non-br clients.
+        if rule.compress {
+            req.headers_mut()
+                .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        } else {
+            req.headers_mut().remove(header::ACCEPT_ENCODING);
+        }
+
+        let upstream_resp = self.inner.proxy.forward(req, peer_ip).await;
+        if upstream_resp.status() != StatusCode::OK {
+            return upstream_resp;
+        }
+
+        let headers = upstream_resp.headers();
+        if !is_cacheable_proxy_response(headers, rule.max_entry_bytes) {
+            return upstream_resp;
+        }
+
+        let content_encoding = headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        let upstream_is_gzip = content_encoding.eq_ignore_ascii_case("gzip");
+        if !content_encoding.is_empty()
+            && !upstream_is_gzip
+            && !content_encoding.eq_ignore_ascii_case("identity")
+        {
+            return upstream_resp;
+        }
+
+        let (parts, body) = upstream_resp.into_parts();
+        let raw_bytes = match axum::body::to_bytes(body, rule.max_entry_bytes).await {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(
+                    path = %cache_key.uri_key,
+                    error = %err,
+                    "proxy cache body exceeded max_entry_bytes or read failed"
+                );
+                return json_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "CAP upstream response could not be buffered",
+                );
+            }
+        };
+
+        let content_type = parts.headers.get(header::CONTENT_TYPE).cloned();
+        let cache_control = parts.headers.get(header::CACHE_CONTROL).cloned();
+        let etag = parts
+            .headers
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        let mut extra_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
+        for name in [
+            HeaderName::from_static("content-security-policy"),
+            HeaderName::from_static("x-content-type-options"),
+            HeaderName::from_static("x-robots-tag"),
+            HeaderName::from_static("link"),
+        ] {
+            if let Some(val) = parts.headers.get(&name) {
+                extra_headers.push((name, val.clone()));
+            }
+        }
+
+        let should_gzip = !upstream_is_gzip
+            && rule.compress
+            && raw_bytes.len() >= 512
+            && content_type
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(is_compressible_mime);
+
+        let (stored_bytes, is_gzipped) = if should_gzip {
+            let plain = raw_bytes.clone();
+            match tokio::task::spawn_blocking(move || gzip_bytes(&plain)).await {
+                Ok(Ok(gz)) if gz.len() < raw_bytes.len() => (gz, true),
+                _ => (raw_bytes, false),
+            }
+        } else {
+            (raw_bytes, upstream_is_gzip)
+        };
+
+        let entry = CachedProxyResponse {
+            content_type,
+            cache_control,
+            etag,
+            extra_headers,
+            body: stored_bytes,
+            is_gzipped,
+            expires_at: Instant::now() + Duration::from_secs(rule.ttl_secs),
+        };
+
+        self.inner
+            .proxy_cache
+            .insert(cache_key, entry.clone())
+            .await;
+
+        build_proxy_cached_response(&entry, client_accepts_gzip, false, "rust-edge-proxy-miss")
+            .await
+    }
 }
 
 async fn handle_edge_request(State(edge): State<CapEdge>, req: Request) -> Response {
@@ -790,8 +1051,142 @@ async fn handle_edge_request(State(edge): State<CapEdge>, req: Request) -> Respo
             .await;
     }
 
+    // Step 2.5: Off-heap proxy response cache for read-only public CAP routes.
+    if matches!(*req.method(), Method::GET | Method::HEAD)
+        && let Some((rule_index, rule)) = edge.match_proxy_cache_rule(req.uri().path())
+    {
+        return edge
+            .serve_proxy_cache_route(req, peer_ip, rule_index, rule)
+            .await;
+    }
+
     // Step 3: Transparent streaming reverse proxy to CAP `cds-serve`.
     edge.inner.proxy.forward(req, peer_ip).await
+}
+
+fn is_cacheable_proxy_response(headers: &HeaderMap, max_entry_bytes: usize) -> bool {
+    if headers.contains_key(header::SET_COOKIE) {
+        return false;
+    }
+    if let Some(cc) = headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+    {
+        let lower = cc.to_ascii_lowercase();
+        if lower.contains("private") || lower.contains("no-store") {
+            return false;
+        }
+    }
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > max_entry_bytes
+    {
+        return false;
+    }
+    true
+}
+
+fn is_compressible_mime(content_type: &str) -> bool {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media.starts_with("text/")
+        || media == "application/json"
+        || media == "application/xml"
+        || media == "application/javascript"
+        || media == "image/svg+xml"
+        || media.ends_with("+json")
+        || media.ends_with("+xml")
+}
+
+fn gzip_bytes(plain: &[u8]) -> std::io::Result<Bytes> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(plain)?;
+    let out = encoder.finish()?;
+    Ok(Bytes::from(out))
+}
+
+fn build_proxy_not_modified_response(
+    entry: &CachedProxyResponse,
+    source_header: &'static str,
+) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(HEADER_CONTENT_SOURCE, source_header)
+        .header(header::VARY, "Accept-Encoding");
+    if let Some(etag) = &entry.etag
+        && let Ok(v) = HeaderValue::from_str(etag)
+    {
+        builder = builder.header(header::ETAG, v);
+    }
+    if let Some(cc) = &entry.cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cc.clone());
+    }
+    builder.body(Body::empty()).unwrap_or_else(|_| {
+        json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
+    })
+}
+
+async fn build_proxy_cached_response(
+    entry: &CachedProxyResponse,
+    client_accepts_gzip: bool,
+    is_head: bool,
+    source_header: &'static str,
+) -> Response {
+    let (body_bytes, send_gzip) = if entry.is_gzipped && !client_accepts_gzip {
+        let compressed = entry.body.clone();
+        match tokio::task::spawn_blocking(move || gunzip_bytes(&compressed)).await {
+            Ok(Ok(plain)) => (plain, false),
+            _ => {
+                return json_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to decompress cached response",
+                );
+            }
+        }
+    } else {
+        (entry.body.clone(), entry.is_gzipped)
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(HEADER_CONTENT_SOURCE, source_header)
+        .header(header::VARY, "Accept-Encoding");
+
+    if let Some(ct) = &entry.content_type {
+        builder = builder.header(header::CONTENT_TYPE, ct.clone());
+    }
+    if let Some(cc) = &entry.cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cc.clone());
+    }
+    if let Some(etag) = &entry.etag
+        && let Ok(v) = HeaderValue::from_str(etag)
+    {
+        builder = builder.header(header::ETAG, v);
+    }
+    if send_gzip {
+        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+    }
+    if let Ok(len_val) = HeaderValue::from_str(&body_bytes.len().to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, len_val);
+    }
+    for (name, val) in &entry.extra_headers {
+        builder = builder.header(name.clone(), val.clone());
+    }
+
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from(body_bytes)
+    };
+    builder.body(body).unwrap_or_else(|_| {
+        json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
+    })
 }
 
 fn build_media_access_response(
@@ -1215,6 +1610,7 @@ mod tests {
             rate_limits: Vec::new(),
             coherence: CoherenceConfig::default(),
             media_access: None,
+            ..CapEdgeConfig::default()
         }
     }
 
@@ -2493,6 +2889,7 @@ mod tests {
             rate_limits: Vec::new(),
             coherence: CoherenceConfig::default(),
             media_access: None,
+            ..CapEdgeConfig::default()
         };
 
         let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
@@ -2637,5 +3034,242 @@ mod tests {
             r_strict_404.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
+    }
+
+    #[tokio::test]
+    async fn blob_route_key_prefix_resolves_prefixed_slug_and_preserves_passthrough() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/content/concepts/cap-cds.html"))
+            .respond_with(ResponseTemplate::new(301).insert_header("location", "/concepts/cap-cds"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        let mut concept_route = BlobRouteConfig::new(
+            "/content/concepts/",
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+        );
+        concept_route.key_prefix = Some("concept-".into());
+        concept_route.lowercase_canonical_redirect = false;
+        concept_route.passthrough_suffixes = vec![".html".into()];
+
+        let cfg = CapEdgeConfig {
+            blob_routes: vec![concept_route],
+            ..CapEdgeConfig::default()
+        };
+
+        let store = Arc::new(InMemoryBlobStore::new());
+        store.insert(
+            "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT",
+            "concept-cap-cds",
+            StoredBlob {
+                bytes: gzip_payload(b"<html>concept cap-cds</html>"),
+                content_hash: "c-hash-1".into(),
+                mime_type: "text/html".into(),
+                is_gzipped: true,
+                source_label: "rust-edge-db",
+            },
+        );
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_blob_store(cfg, store, proxy).unwrap();
+        let app = edge.router();
+
+        // 1. Canonical /content/concepts/cap-cds/ resolves concept-cap-cds from HANA BLOB fast-path
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/concepts/cap-cds/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            "rust-edge-db"
+        );
+        assert_eq!(
+            r1.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            b"<html>concept cap-cds</html>"
+        );
+
+        // 2. .html suffix passes through to CAP for exact 301 redirect
+        let r2 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/content/concepts/cap-cds.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            r2.headers().get(header::LOCATION).unwrap(),
+            "/concepts/cap-cds"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_cache_caches_public_json_gzips_respects_exact_auth_private_and_coherence() {
+        let upstream = MockServer::start().await;
+        let big_json = serde_json::json!({
+            "version": 42,
+            "items": (0..40).map(|i| format!("tutorial-slug-{i:03}")).collect::<Vec<_>>()
+        })
+        .to_string();
+
+        // 1. Public /content/nav should be hit ONCE before bump_generation, then ONCE after.
+        Mock::given(method("GET"))
+            .and(path("/content/nav"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json; charset=utf-8")
+                    .insert_header("cache-control", "public, max-age=60")
+                    .set_body_string(big_json.clone()),
+            )
+            .expect(2)
+            .mount(&upstream)
+            .await;
+
+        // 2. /api/alerts/me must NOT match exact = true rule for /api/alerts
+        Mock::given(method("GET"))
+            .and(path("/api/alerts/me"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("cache-control", "private, no-store")
+                    .set_body_string(r#"{"user":"alice"}"#),
+            )
+            .expect(2)
+            .mount(&upstream)
+            .await;
+
+        // 3. Private Cache-Control response on a cached prefix must NEVER be cached
+        Mock::given(method("GET"))
+            .and(path("/build/private-item"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("cache-control", "private, no-store")
+                    .set_body_string(r#"{"secret":true}"#),
+            )
+            .expect(2)
+            .mount(&upstream)
+            .await;
+
+        let mut nav_rule = ProxyCacheRule::new("/content/nav", 60);
+        nav_rule.exact = true;
+        let mut alerts_rule = ProxyCacheRule::new("/api/alerts", 30);
+        alerts_rule.exact = true;
+        let build_rule = ProxyCacheRule::new("/build/", 60);
+
+        let cfg = CapEdgeConfig {
+            proxy_cache: vec![nav_rule, alerts_rule, build_rule],
+            ..CapEdgeConfig::default()
+        };
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_upstream_only(cfg, proxy).unwrap();
+        let app = edge.router();
+
+        // Miss -> populates off-heap gzip cache; gzip client gets Content-Encoding: gzip
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/nav")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            "rust-edge-proxy-miss"
+        );
+        assert_eq!(r1.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let gz_body = r1.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            gunzip_bytes(&gz_body).unwrap().as_ref(),
+            big_json.as_bytes()
+        );
+
+        // Hit -> non-gzip client gets auto-decompressed JSON from cache without hitting upstream
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/nav")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(
+            r2.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            SOURCE_PROXY_CACHE
+        );
+        assert!(r2.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            r2.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            big_json.as_bytes()
+        );
+
+        // Coherence invalidation forces upstream re-fetch (2nd upstream hit)
+        edge.bump_generation();
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/content/nav")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r3.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+            "rust-edge-proxy-miss"
+        );
+
+        // /api/alerts/me never matches exact /api/alerts rule (2 upstream hits)
+        for _ in 0..2 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/alerts/me")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert!(r.headers().get(HEADER_CONTENT_SOURCE).is_none());
+        }
+
+        // Cache-Control: private, no-store on /build/private-item is never cached (2 upstream hits)
+        for _ in 0..2 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/build/private-item")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert!(r.headers().get(HEADER_CONTENT_SOURCE).is_none());
+        }
     }
 }

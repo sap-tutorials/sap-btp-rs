@@ -77,4 +77,6 @@ module.exports = {
   computeWcc: nativeBinding.computeWcc,
   extractStepText: nativeBinding.extractStepText,
   parseSparqlExploreGraph: nativeBinding.parseSparqlExploreGraph,
+  findNearDuplicates: nativeBinding.findNearDuplicates,
+  findExploreBfsPath: nativeBinding.findExploreBfsPath,
 };

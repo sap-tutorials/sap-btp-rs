@@ -195,6 +195,31 @@ export interface StepTextRecord {
   charCount: number;
 }
 
+export interface ExploreIriSegment {
+  segment: string;
+  type: string;
+  short: string;
+}
+
+export interface ExploreGraphNode {
+  id: string;
+  type: string;
+  slug: string;
+  label: string;
+}
+
+export interface ExploreGraphEdge {
+  s: string;
+  p: string;
+  o: string;
+}
+
+export interface ExploreGraphOutput {
+  nodes: ExploreGraphNode[];
+  edges: ExploreGraphEdge[];
+  droppedBindings: number;
+}
+
 /** Off-heap symmetric co-completion pair aggregator with per-source top-N cap. */
 export function aggregateCoCompletions(
   records: CoCompletionRecord[],
@@ -213,3 +238,13 @@ export function computeWcc(vertices: string[], edges: GraphEdge[]): WccResult;
 
 /** Pure-Rust gzip + root-level `[data-step]` HTML step text extractor (Cheerio replacement). */
 export function extractStepText(gzBuffer: Buffer, maxChunkChars?: number): StepTextRecord[];
+
+/**
+ * Stream-parse a W3C SPARQL 1.1 JSON results string off-heap into deduplicated explore-graph
+ * nodes and edges without materializing an intermediate V8 JSON DOM.
+ */
+export function parseSparqlExploreGraph(
+  sparqlJson: string,
+  iriPrefix: string,
+  iriSegments: ExploreIriSegment[]
+): ExploreGraphOutput;

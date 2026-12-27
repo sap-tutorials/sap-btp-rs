@@ -76,4 +76,5 @@ module.exports = {
   computePagerank: nativeBinding.computePagerank,
   computeWcc: nativeBinding.computeWcc,
   extractStepText: nativeBinding.extractStepText,
+  parseSparqlExploreGraph: nativeBinding.parseSparqlExploreGraph,
 };

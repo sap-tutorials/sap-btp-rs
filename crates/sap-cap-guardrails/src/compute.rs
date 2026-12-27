@@ -12,12 +12,15 @@
 //! - [`extract_step_text`]: Pure-Rust gzip decompression + HTML scanner replacing Cheerio for
 //!   extracting normalized, sentence-truncated text from root-level `[data-step]` containers.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::io::Read;
 
 use flate2::read::GzDecoder;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Default top-N neighbor cap per source slug in [`aggregate_co_completions`].
 pub const DEFAULT_CO_COMPLETION_TOP_N: usize = 20;
@@ -929,6 +932,659 @@ pub fn extract_step_text(gz_bytes: &[u8], max_chunk_chars: usize) -> Vec<StepTex
     out
 }
 
+// =============================================================================
+// Streaming W3C SPARQL 1.1 JSON Results -> Explore Graph parser
+// =============================================================================
+
+/// Mapping rule from a knowledge-graph IRI tail segment (e.g. `"tutorial/"`)
+/// to its canonical entity type (e.g. `"tutorial"`) and short node-ID prefix (e.g. `"t"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreIriSegment {
+    /// Tail segment immediately following `iri_prefix` (e.g. `"tutorial/"`).
+    pub segment: String,
+    /// Canonical entity type emitted on [`ExploreGraphNode::entity_type`].
+    pub entity_type: String,
+    /// Short node-ID prefix used to build `"<short>:<slug>"` IDs (e.g. `"t"`).
+    pub short_prefix: String,
+}
+
+/// Deduplicated graph node emitted by [`parse_sparql_explore_graph`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreGraphNode {
+    /// Canonical compact node ID in `"<short_prefix>:<slug>"` form.
+    pub id: String,
+    /// Canonical entity type (serialized as `"type"` in JSON / JS).
+    #[serde(rename = "type")]
+    pub entity_type: String,
+    /// Entity slug extracted from the IRI tail.
+    pub slug: String,
+    /// Display label resolved from `Name`/`Title`/`Label` bindings (falling back to `slug`).
+    pub label: String,
+}
+
+/// Deduplicated directed graph edge emitted by [`parse_sparql_explore_graph`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreGraphEdge {
+    /// Subject node ID (`"<short>:<slug>"`).
+    pub s: String,
+    /// Short predicate name (with `iri_prefix` stripped when present).
+    pub p: String,
+    /// Object node ID (`"<short>:<slug>"`).
+    pub o: String,
+}
+
+/// Result of [`parse_sparql_explore_graph`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreGraphOutput {
+    /// Deduplicated graph nodes in first-seen order.
+    pub nodes: Vec<ExploreGraphNode>,
+    /// Deduplicated directed edges in first-seen order.
+    pub edges: Vec<ExploreGraphEdge>,
+    /// Count of non-empty SPARQL bindings whose subject or object IRI did not match
+    /// `iri_prefix` + any configured [`ExploreIriSegment`].
+    pub dropped_bindings: u32,
+}
+
+struct CowStrSeed;
+
+impl<'de> DeserializeSeed<'de> for CowStrSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct OptStrVisitor;
+
+        impl<'de> Visitor<'de> for OptStrVisitor {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string or any ignorable JSON value")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v)))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(OptStrVisitor)
+    }
+}
+
+/// Extracts only the `"value"` string field from a W3C SPARQL JSON binding term object
+/// (e.g. `{"type":"uri","value":"https://..."}`), ignoring `"type"`, `"datatype"`, `"xml:lang"`.
+struct SparqlTermValueSeed;
+
+impl<'de> DeserializeSeed<'de> for SparqlTermValueSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct TermVisitor;
+
+        impl<'de> Visitor<'de> for TermVisitor {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a SPARQL JSON binding term object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut val: Option<Cow<'de, str>> = None;
+                while let Some(key) = map.next_key_seed(CowStrSeed)? {
+                    if key.as_deref() == Some("value") {
+                        val = map.next_value_seed(CowStrSeed)?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(val)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(TermVisitor)
+    }
+}
+
+struct ExploreParseState<'a> {
+    iri_prefix: &'a str,
+    iri_segments: &'a [ExploreIriSegment],
+    nodes: Vec<ExploreGraphNode>,
+    node_idx_by_id: HashMap<String, u32>,
+    edges: Vec<ExploreGraphEdge>,
+    pred_id_by_str: HashMap<String, u32>,
+    seen_edges: HashSet<(u32, u32, u32)>,
+    dropped_bindings: u32,
+}
+
+impl<'a> ExploreParseState<'a> {
+    fn parse_entity_iri<'b>(&self, iri: &'b str) -> Option<(&'a ExploreIriSegment, &'b str)> {
+        let tail = iri.strip_prefix(self.iri_prefix)?;
+        for seg in self.iri_segments {
+            if let Some(slug) = tail.strip_prefix(seg.segment.as_str())
+                && !slug.is_empty()
+            {
+                return Some((seg, slug));
+            }
+        }
+        None
+    }
+
+    fn upsert_node(&mut self, seg: &ExploreIriSegment, slug: &str, label: Option<&str>) -> u32 {
+        let mut id = String::with_capacity(seg.short_prefix.len() + 1 + slug.len());
+        id.push_str(&seg.short_prefix);
+        id.push(':');
+        id.push_str(slug);
+
+        if let Some(&idx) = self.node_idx_by_id.get(&id) {
+            if let Some(lbl) = label
+                && !lbl.is_empty()
+            {
+                let existing = &mut self.nodes[idx as usize];
+                if existing.label == existing.slug {
+                    existing.label = lbl.to_owned();
+                }
+            }
+            return idx;
+        }
+
+        let idx = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        let node_label = match label {
+            Some(lbl) if !lbl.is_empty() => lbl.to_owned(),
+            _ => slug.to_owned(),
+        };
+        self.node_idx_by_id.insert(id.clone(), idx);
+        self.nodes.push(ExploreGraphNode {
+            id,
+            entity_type: seg.entity_type.clone(),
+            slug: slug.to_owned(),
+            label: node_label,
+        });
+        idx
+    }
+
+    fn intern_predicate(&mut self, pred: &str) -> u32 {
+        if let Some(&id) = self.pred_id_by_str.get(pred) {
+            return id;
+        }
+        let id = u32::try_from(self.pred_id_by_str.len()).unwrap_or(u32::MAX);
+        self.pred_id_by_str.insert(pred.to_owned(), id);
+        id
+    }
+
+    fn ingest_row(
+        &mut self,
+        s: &str,
+        p: &str,
+        o: &str,
+        s_label: Option<&str>,
+        o_label: Option<&str>,
+    ) {
+        let Some((s_seg, s_slug)) = self.parse_entity_iri(s) else {
+            if !s.is_empty() || !o.is_empty() {
+                self.dropped_bindings = self.dropped_bindings.saturating_add(1);
+            }
+            return;
+        };
+        let Some((o_seg, o_slug)) = self.parse_entity_iri(o) else {
+            if !s.is_empty() || !o.is_empty() {
+                self.dropped_bindings = self.dropped_bindings.saturating_add(1);
+            }
+            return;
+        };
+
+        let s_idx = self.upsert_node(s_seg, s_slug, s_label);
+        let o_idx = self.upsert_node(o_seg, o_slug, o_label);
+
+        let pred = p.strip_prefix(self.iri_prefix).unwrap_or(p);
+        let pred_id = self.intern_predicate(pred);
+
+        if self.seen_edges.insert((s_idx, pred_id, o_idx)) {
+            let s_id = self.nodes[s_idx as usize].id.clone();
+            let o_id = self.nodes[o_idx as usize].id.clone();
+            self.edges.push(ExploreGraphEdge {
+                s: s_id,
+                p: pred.to_owned(),
+                o: o_id,
+            });
+        }
+    }
+}
+
+struct BindingRowSeed<'s, 'a> {
+    state: &'s mut ExploreParseState<'a>,
+}
+
+impl<'de, 's, 'a> DeserializeSeed<'de> for BindingRowSeed<'s, 'a> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct BindingRowVisitor<'s, 'a> {
+            state: &'s mut ExploreParseState<'a>,
+        }
+
+        impl<'de, 's, 'a> Visitor<'de> for BindingRowVisitor<'s, 'a> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a SPARQL JSON binding row object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut s: Option<Cow<'de, str>> = None;
+                let mut p: Option<Cow<'de, str>> = None;
+                let mut o: Option<Cow<'de, str>> = None;
+                let mut s_name: Option<Cow<'de, str>> = None;
+                let mut s_title: Option<Cow<'de, str>> = None;
+                let mut s_label: Option<Cow<'de, str>> = None;
+                let mut o_name: Option<Cow<'de, str>> = None;
+                let mut o_title: Option<Cow<'de, str>> = None;
+                let mut o_label: Option<Cow<'de, str>> = None;
+
+                while let Some(key) = map.next_key_seed(CowStrSeed)? {
+                    match key.as_deref() {
+                        Some("s") => s = map.next_value_seed(SparqlTermValueSeed)?,
+                        Some("p") => p = map.next_value_seed(SparqlTermValueSeed)?,
+                        Some("o") => o = map.next_value_seed(SparqlTermValueSeed)?,
+                        Some("sName") => s_name = map.next_value_seed(SparqlTermValueSeed)?,
+                        Some("sTitle") => s_title = map.next_value_seed(SparqlTermValueSeed)?,
+                        Some("sLabel") => s_label = map.next_value_seed(SparqlTermValueSeed)?,
+                        Some("oName") => o_name = map.next_value_seed(SparqlTermValueSeed)?,
+                        Some("oTitle") => o_title = map.next_value_seed(SparqlTermValueSeed)?,
+                        Some("oLabel") => o_label = map.next_value_seed(SparqlTermValueSeed)?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                fn pick_label<'b>(
+                    a: &'b Option<Cow<'_, str>>,
+                    b: &'b Option<Cow<'_, str>>,
+                    c: &'b Option<Cow<'_, str>>,
+                ) -> Option<&'b str> {
+                    for candidate in [a.as_deref(), b.as_deref(), c.as_deref()] {
+                        if let Some(v) = candidate
+                            && !v.is_empty()
+                        {
+                            return Some(v);
+                        }
+                    }
+                    None
+                }
+
+                let s_str = s.as_deref().unwrap_or("");
+                let p_str = p.as_deref().unwrap_or("");
+                let o_str = o.as_deref().unwrap_or("");
+                let resolved_s_label = pick_label(&s_name, &s_title, &s_label);
+                let resolved_o_label = pick_label(&o_name, &o_title, &o_label);
+
+                self.state
+                    .ingest_row(s_str, p_str, o_str, resolved_s_label, resolved_o_label);
+                Ok(())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(BindingRowVisitor { state: self.state })
+    }
+}
+
+struct BindingsSeqSeed<'s, 'a> {
+    state: &'s mut ExploreParseState<'a>,
+}
+
+impl<'de, 's, 'a> DeserializeSeed<'de> for BindingsSeqSeed<'s, 'a> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct BindingsSeqVisitor<'s, 'a> {
+            state: &'s mut ExploreParseState<'a>,
+        }
+
+        impl<'de, 's, 'a> Visitor<'de> for BindingsSeqVisitor<'s, 'a> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a SPARQL JSON bindings array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq
+                    .next_element_seed(BindingRowSeed { state: self.state })?
+                    .is_some()
+                {}
+                Ok(())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(BindingsSeqVisitor { state: self.state })
+    }
+}
+
+struct ResultsObjSeed<'s, 'a> {
+    state: &'s mut ExploreParseState<'a>,
+}
+
+impl<'de, 's, 'a> DeserializeSeed<'de> for ResultsObjSeed<'s, 'a> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct ResultsObjVisitor<'s, 'a> {
+            state: &'s mut ExploreParseState<'a>,
+        }
+
+        impl<'de, 's, 'a> Visitor<'de> for ResultsObjVisitor<'s, 'a> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a SPARQL JSON results object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(key) = map.next_key_seed(CowStrSeed)? {
+                    if key.as_deref() == Some("bindings") {
+                        map.next_value_seed(BindingsSeqSeed { state: self.state })?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(ResultsObjVisitor { state: self.state })
+    }
+}
+
+struct RootSparqlSeed<'s, 'a> {
+    state: &'s mut ExploreParseState<'a>,
+}
+
+impl<'de, 's, 'a> DeserializeSeed<'de> for RootSparqlSeed<'s, 'a> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct RootVisitor<'s, 'a> {
+            state: &'s mut ExploreParseState<'a>,
+        }
+
+        impl<'de, 's, 'a> Visitor<'de> for RootVisitor<'s, 'a> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a W3C SPARQL 1.1 JSON results object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(key) = map.next_key_seed(CowStrSeed)? {
+                    if key.as_deref() == Some("results") {
+                        map.next_value_seed(ResultsObjSeed { state: self.state })?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(RootVisitor { state: self.state })
+    }
+}
+
+/// Stream-parse a W3C SPARQL 1.1 JSON results payload into deduplicated explore-graph
+/// nodes and directed edges in O(1) per-binding scratch memory.
+///
+/// Designed to replace V8 `JSON.parse()` on large `EXPLORE_GRAPH_BULK` SPARQL responses
+/// (where Cartesian `OPTIONAL` label bindings can produce hundreds of thousands of rows
+/// and spike Node.js heap by >1 GB). Instead of materializing an intermediate JSON DOM
+/// or bindings array, this function streams `results.bindings` one row at a time via
+/// `serde_json::Deserializer` and deduplicates directly into compact node/edge vectors
+/// using dense `u32` IDs.
+///
+/// Fail-open contract (matching `packages/kg/kg-explore-data.js`):
+/// - Empty, non-JSON (e.g. XML), or malformed inputs return an empty [`ExploreGraphOutput`].
+/// - Label resolution follows `Name -> Title -> Label -> slug` and upgrades an existing
+///   node's label if a later binding provides a label while `existing.label == existing.slug`.
+/// - Non-empty bindings whose subject or object IRI fails prefix/segment matching are
+///   counted in `dropped_bindings`.
+#[must_use]
+pub fn parse_sparql_explore_graph(
+    sparql_json: &str,
+    iri_prefix: &str,
+    iri_segments: &[ExploreIriSegment],
+) -> ExploreGraphOutput {
+    if sparql_json.is_empty() || iri_prefix.is_empty() || iri_segments.is_empty() {
+        return ExploreGraphOutput::default();
+    }
+
+    let mut state = ExploreParseState {
+        iri_prefix,
+        iri_segments,
+        nodes: Vec::new(),
+        node_idx_by_id: HashMap::new(),
+        edges: Vec::new(),
+        pred_id_by_str: HashMap::new(),
+        seen_edges: HashSet::new(),
+        dropped_bindings: 0,
+    };
+
+    let mut de = serde_json::Deserializer::from_str(sparql_json);
+    let seed = RootSparqlSeed { state: &mut state };
+    if seed.deserialize(&mut de).is_err() || de.end().is_err() {
+        return ExploreGraphOutput::default();
+    }
+
+    ExploreGraphOutput {
+        nodes: state.nodes,
+        edges: state.edges,
+        dropped_bindings: state.dropped_bindings,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -1355,5 +2011,173 @@ mod tests {
         );
         assert!(!not_converged.converged);
         assert_eq!(not_converged.iterations, 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // parse_sparql_explore_graph
+    // -------------------------------------------------------------------------
+
+    fn sample_iri_segments() -> Vec<ExploreIriSegment> {
+        vec![
+            ExploreIriSegment {
+                segment: "tutorial/".into(),
+                entity_type: "tutorial".into(),
+                short_prefix: "t".into(),
+            },
+            ExploreIriSegment {
+                segment: "concept/".into(),
+                entity_type: "concept".into(),
+                short_prefix: "c".into(),
+            },
+            ExploreIriSegment {
+                segment: "mission/".into(),
+                entity_type: "mission".into(),
+                short_prefix: "m".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn parse_sparql_explore_graph_dedups_and_resolves_label_precedence() {
+        let json = r#"{
+          "head": { "vars": ["s", "p", "o", "sName", "oName", "sTitle", "oTitle", "sLabel", "oLabel"] },
+          "results": {
+            "bindings": [
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/cap-handlers" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/teaches" },
+                "o": { "type": "uri", "value": "https://developers.sap.com/kg/concept/cds-services" },
+                "sLabel": { "type": "literal", "value": "Fallback Label" },
+                "oName": { "type": "literal", "value": "CDS Services" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/cap-handlers" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/teaches" },
+                "o": { "type": "uri", "value": "https://developers.sap.com/kg/concept/cds-services" },
+                "sTitle": { "type": "literal", "value": "Write \"CAP\" Handlers" },
+                "oName": { "type": "literal", "value": "CDS Services" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/cap-upgrade" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/partOf" },
+                "o": { "type": "uri", "value": "https://developers.sap.com/kg/mission/cap-btp" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/cap-upgrade" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/partOf" },
+                "o": { "type": "uri", "value": "https://developers.sap.com/kg/mission/cap-btp" },
+                "sTitle": { "type": "literal", "value": "Upgrade CAP\u2014v10" },
+                "oLabel": { "type": "literal", "value": "CAP on BTP Mission" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/unknown/foo" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/teaches" },
+                "o": { "type": "uri", "value": "https://developers.sap.com/kg/concept/cds-services" }
+              },
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/" },
+                "p": { "type": "uri", "value": "https://developers.sap.com/kg/teaches" },
+                "o": { "type": "uri", "value": "https://developers.sap.com/kg/concept/cds-services" }
+              },
+              {}
+            ]
+          }
+        }"#;
+
+        let out = parse_sparql_explore_graph(
+            json,
+            "https://developers.sap.com/kg/",
+            &sample_iri_segments(),
+        );
+
+        assert_eq!(out.dropped_bindings, 2);
+        assert_eq!(out.edges.len(), 2);
+        assert_eq!(
+            out.edges[0],
+            ExploreGraphEdge {
+                s: "t:cap-handlers".into(),
+                p: "teaches".into(),
+                o: "c:cds-services".into(),
+            }
+        );
+        assert_eq!(
+            out.edges[1],
+            ExploreGraphEdge {
+                s: "t:cap-upgrade".into(),
+                p: "partOf".into(),
+                o: "m:cap-btp".into(),
+            }
+        );
+
+        let by_id: HashMap<&str, &ExploreGraphNode> =
+            out.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        assert_eq!(by_id.len(), 4);
+        // First row set non-slug label "Fallback Label"; second row must NOT overwrite it.
+        assert_eq!(by_id["t:cap-handlers"].label, "Fallback Label");
+        assert_eq!(by_id["c:cds-services"].label, "CDS Services");
+        // Third row had no label (fell back to slug); fourth row upgrades both labels!
+        assert_eq!(by_id["t:cap-upgrade"].label, "Upgrade CAP\u{2014}v10");
+        assert_eq!(by_id["m:cap-btp"].label, "CAP on BTP Mission");
+    }
+
+    #[test]
+    fn parse_sparql_explore_graph_fails_open_on_xml_empty_or_malformed_json() {
+        let segs = sample_iri_segments();
+        let prefix = "https://developers.sap.com/kg/";
+
+        assert_eq!(
+            parse_sparql_explore_graph("", prefix, &segs),
+            ExploreGraphOutput::default()
+        );
+        assert_eq!(
+            parse_sparql_explore_graph("<sparql><results/></sparql>", prefix, &segs),
+            ExploreGraphOutput::default()
+        );
+        assert_eq!(
+            parse_sparql_explore_graph("{\"results\":{\"bindings\":[{\"s\":", prefix, &segs),
+            ExploreGraphOutput::default()
+        );
+        assert_eq!(
+            parse_sparql_explore_graph("{\"results\":{\"bindings\":[]}} trailing", prefix, &segs),
+            ExploreGraphOutput::default()
+        );
+        assert_eq!(
+            parse_sparql_explore_graph("{\"results\":null}", prefix, &segs),
+            ExploreGraphOutput::default()
+        );
+    }
+
+    #[test]
+    fn parse_sparql_explore_graph_preserves_external_predicate_and_label_priority_order() {
+        let json = r#"{
+          "results": {
+            "bindings": [
+              {
+                "s": { "type": "uri", "value": "https://developers.sap.com/kg/tutorial/t1" },
+                "p": { "type": "uri", "value": "http://www.w3.org/2000/01/rdf-schema#seeAlso" },
+                "o": { "type": "uri", "value": "https://developers.sap.com/kg/concept/c1" },
+                "sLabel": { "type": "literal", "value": "L3" },
+                "sTitle": { "type": "literal", "value": "L2" },
+                "sName": { "type": "literal", "value": "L1" },
+                "oLabel": { "type": "literal", "value": "O3" },
+                "oTitle": { "type": "literal", "value": "O2" }
+              }
+            ]
+          }
+        }"#;
+
+        let out = parse_sparql_explore_graph(
+            json,
+            "https://developers.sap.com/kg/",
+            &sample_iri_segments(),
+        );
+        assert_eq!(out.dropped_bindings, 0);
+        assert_eq!(out.edges.len(), 1);
+        assert_eq!(
+            out.edges[0].p,
+            "http://www.w3.org/2000/01/rdf-schema#seeAlso"
+        );
+        assert_eq!(out.nodes[0].label, "L1");
+        assert_eq!(out.nodes[1].label, "O2");
     }
 }

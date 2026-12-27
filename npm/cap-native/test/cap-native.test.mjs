@@ -105,6 +105,37 @@ assert.equal(steps.length, 1);
 assert.equal(steps[0].stepNumber, 1);
 assert.ok(steps[0].text.includes('Run cds & test.'));
 
+// 6b. Streaming off-heap SPARQL explore-graph parser
+const exploreJson = JSON.stringify({
+  results: {
+    bindings: [
+      {
+        s: { type: 'uri', value: 'https://developers.sap.com/kg/tutorial/cap-1' },
+        p: { type: 'uri', value: 'https://developers.sap.com/kg/teaches' },
+        o: { type: 'uri', value: 'https://developers.sap.com/kg/concept/cds' },
+        sTitle: { type: 'literal', value: 'CAP 1' },
+        oName: { type: 'literal', value: 'CDS' },
+      },
+      {
+        s: { type: 'uri', value: 'https://developers.sap.com/kg/tutorial/cap-1' },
+        p: { type: 'uri', value: 'https://developers.sap.com/kg/teaches' },
+        o: { type: 'uri', value: 'https://developers.sap.com/kg/concept/cds' },
+      },
+    ],
+  },
+});
+const explore = capNative.parseSparqlExploreGraph(exploreJson, 'https://developers.sap.com/kg/', [
+  { segment: 'tutorial/', type: 'tutorial', short: 't' },
+  { segment: 'concept/', type: 'concept', short: 'c' },
+]);
+assert.equal(explore.droppedBindings, 0);
+assert.equal(explore.nodes.length, 2);
+assert.equal(explore.nodes[0].id, 't:cap-1');
+assert.equal(explore.nodes[0].type, 'tutorial');
+assert.equal(explore.nodes[0].label, 'CAP 1');
+assert.equal(explore.edges.length, 1);
+assert.deepEqual(explore.edges[0], { s: 't:cap-1', p: 'teaches', o: 'c:cds' });
+
 // 7. Micro-benchmark (5,000 calls across all 3 engines directly from Node.js!)
 const N = 5000;
 const tMem = performance.now();

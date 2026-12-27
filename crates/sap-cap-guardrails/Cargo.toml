@@ -17,9 +17,7 @@ workspace = true
 flate2.workspace = true
 regex.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 spargebra.workspace = true
 sqlparser = { workspace = true, features = ["visitor"] }
-
-[dev-dependencies]
-serde_json.workspace = true

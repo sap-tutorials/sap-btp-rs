@@ -641,16 +641,76 @@ async fn main() -> ExitCode {
         "approuter-rs listening"
     );
 
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let mut child_crashed = false;
+
+    let serve_result = {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = std::future::IntoFuture::into_future(
+            axum::serve(listener, app).with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            }),
+        );
+        tokio::pin!(server);
+
+        // Non-destructively poll the supervised Node child so an OOM kill or crash
+        // immediately closes port $PORT instead of serving 502s until CF liveness fails.
+        let child_monitor = async {
+            match supervisor.as_ref() {
+                Some(sup) => {
+                    let mut interval = tokio::time::interval(Duration::from_millis(250));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        match sup.try_exit_status().await {
+                            Ok(Some(status)) => return Ok(status),
+                            Ok(None) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(child_monitor);
+
+        tokio::select! {
+            res = &mut server => res,
+            () = shutdown_signal() => {
+                let _ = shutdown_tx.send(());
+                server.await
+            }
+            exit_res = &mut child_monitor => {
+                child_crashed = true;
+                match exit_res {
+                    Ok(status) => {
+                        error!(
+                            %status,
+                            "supervised Node AppRouter child exited unexpectedly; stopping approuter-rs so orchestrator replaces this instance"
+                        );
+                    }
+                    Err(err) => {
+                        error!(
+                            error = %err,
+                            "error monitoring supervised Node AppRouter child; stopping approuter-rs"
+                        );
+                    }
+                }
+                let _ = shutdown_tx.send(());
+                server.await
+            }
+        }
+    };
 
     if let Some(handles) = dynamic_redirect_handles {
         handles.shutdown().await;
     }
 
-    if let Some(sup) = supervisor {
+    if !child_crashed && let Some(sup) = supervisor {
         let _ = sup.shutdown().await;
+    }
+
+    if child_crashed {
+        return ExitCode::FAILURE;
     }
 
     match serve_result {

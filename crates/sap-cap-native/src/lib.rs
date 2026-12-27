@@ -12,12 +12,13 @@ use std::collections::HashSet;
 use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 use sap_cap_guardrails::{
-    DEFAULT_DUPLICATE_THRESHOLD, GuardrailCategory, MemoryGuardConfig, PageRankConfig,
-    SparqlGuardConfig, SparqlQueryKind, SqlGuardConfig,
+    DEFAULT_DUPLICATE_THRESHOLD, ExploreIriSegment, GuardrailCategory, MemoryGuardConfig,
+    PageRankConfig, SparqlGuardConfig, SparqlQueryKind, SqlGuardConfig,
     aggregate_co_completions as core_aggregate_co_completions,
     compute_memory_hash as core_compute_memory_hash, compute_pagerank as core_compute_pagerank,
     compute_wcc as core_compute_wcc, extract_step_text as core_extract_step_text,
     is_duplicate_of_any, jaccard_similarity as core_jaccard_similarity,
+    parse_sparql_explore_graph as core_parse_sparql_explore_graph,
     sanitize_memory_text as core_sanitize_memory_text, validate_memory,
     validate_readonly_sparql as core_validate_readonly_sparql,
     validate_select_sql as core_validate_select_sql,
@@ -415,6 +416,59 @@ pub struct StepTextRecordJs {
     pub char_count: u32,
 }
 
+/// IRI tail-segment mapping rule passed to [`parse_sparql_explore_graph`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ExploreIriSegmentJs {
+    /// Tail segment immediately following `iriPrefix` (e.g. `"tutorial/"`).
+    pub segment: String,
+    /// Canonical entity type (e.g. `"tutorial"`).
+    #[napi(js_name = "type")]
+    pub entity_type: String,
+    /// Short node-ID prefix (e.g. `"t"`).
+    #[napi(js_name = "short")]
+    pub short_prefix: String,
+}
+
+/// Deduplicated graph node returned by [`parse_sparql_explore_graph`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ExploreGraphNodeJs {
+    /// Compact `"<short>:<slug>"` node identifier.
+    pub id: String,
+    /// Canonical entity type.
+    #[napi(js_name = "type")]
+    pub entity_type: String,
+    /// Entity slug extracted from the IRI.
+    pub slug: String,
+    /// Resolved display label (falling back to `slug`).
+    pub label: String,
+}
+
+/// Deduplicated directed edge returned by [`parse_sparql_explore_graph`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ExploreGraphEdgeJs {
+    /// Subject node ID.
+    pub s: String,
+    /// Short predicate name.
+    pub p: String,
+    /// Object node ID.
+    pub o: String,
+}
+
+/// Result returned by [`parse_sparql_explore_graph`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ExploreGraphOutputJs {
+    /// Deduplicated graph nodes in first-seen order.
+    pub nodes: Vec<ExploreGraphNodeJs>,
+    /// Deduplicated directed edges in first-seen order.
+    pub edges: Vec<ExploreGraphEdgeJs>,
+    /// Count of non-empty SPARQL bindings whose subject or object IRI did not match any segment.
+    pub dropped_bindings: u32,
+}
+
 /// Aggregate tutorial co-completion pairs off-heap using dense `u32` IDs and flat `u64` pair keys.
 #[napi]
 pub fn aggregate_co_completions(
@@ -501,6 +555,48 @@ pub fn extract_step_text(gz_buffer: Buffer, max_chunk_chars: Option<u32>) -> Vec
             char_count: rec.char_count,
         })
         .collect()
+}
+
+/// Stream-parse a W3C SPARQL 1.1 JSON results string off-heap into deduplicated explore-graph
+/// nodes and edges without materializing a V8 JSON DOM.
+#[napi]
+pub fn parse_sparql_explore_graph(
+    sparql_json: String,
+    iri_prefix: String,
+    iri_segments: Vec<ExploreIriSegmentJs>,
+) -> ExploreGraphOutputJs {
+    let segments: Vec<ExploreIriSegment> = iri_segments
+        .into_iter()
+        .map(|s| ExploreIriSegment {
+            segment: s.segment,
+            entity_type: s.entity_type,
+            short_prefix: s.short_prefix,
+        })
+        .collect();
+
+    let out = core_parse_sparql_explore_graph(&sparql_json, &iri_prefix, &segments);
+    ExploreGraphOutputJs {
+        nodes: out
+            .nodes
+            .into_iter()
+            .map(|n| ExploreGraphNodeJs {
+                id: n.id,
+                entity_type: n.entity_type,
+                slug: n.slug,
+                label: n.label,
+            })
+            .collect(),
+        edges: out
+            .edges
+            .into_iter()
+            .map(|e| ExploreGraphEdgeJs {
+                s: e.s,
+                p: e.p,
+                o: e.o,
+            })
+            .collect(),
+        dropped_bindings: out.dropped_bindings,
+    }
 }
 
 #[cfg(test)]
@@ -601,5 +697,28 @@ mod tests {
         assert_eq!(wcc.component_count, 2);
         assert_eq!(wcc.components[0].component_size, 2);
         assert_eq!(wcc.components[2].component_size, 1);
+
+        let explore_json = r#"{"results":{"bindings":[{"s":{"type":"uri","value":"https://developers.sap.com/kg/tutorial/cap-1"},"p":{"type":"uri","value":"https://developers.sap.com/kg/teaches"},"o":{"type":"uri","value":"https://developers.sap.com/kg/concept/cds"},"sTitle":{"type":"literal","value":"CAP 1"}}]}}"#;
+        let explore = parse_sparql_explore_graph(
+            explore_json.into(),
+            "https://developers.sap.com/kg/".into(),
+            vec![
+                ExploreIriSegmentJs {
+                    segment: "tutorial/".into(),
+                    entity_type: "tutorial".into(),
+                    short_prefix: "t".into(),
+                },
+                ExploreIriSegmentJs {
+                    segment: "concept/".into(),
+                    entity_type: "concept".into(),
+                    short_prefix: "c".into(),
+                },
+            ],
+        );
+        assert_eq!(explore.dropped_bindings, 0);
+        assert_eq!(explore.nodes.len(), 2);
+        assert_eq!(explore.nodes[0].label, "CAP 1");
+        assert_eq!(explore.edges.len(), 1);
+        assert_eq!(explore.edges[0].p, "teaches");
     }
 }

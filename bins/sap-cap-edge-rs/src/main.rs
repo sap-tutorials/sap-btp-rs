@@ -378,22 +378,73 @@ async fn main() -> ExitCode {
         "CAP data-plane edge listening"
     );
 
-    let serve_result = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await;
+    let mut child_crashed_code: Option<ExitCode> = None;
+
+    let serve_result = {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = std::future::IntoFuture::into_future(
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            }),
+        );
+        tokio::pin!(server);
+
+        let child_wait = async {
+            match supervisor.as_mut() {
+                Some(sup) => Some(sup.wait().await),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(child_wait);
+
+        tokio::select! {
+            res = &mut server => res,
+            () = shutdown_signal() => {
+                let _ = shutdown_tx.send(());
+                server.await
+            }
+            exit_res = &mut child_wait => {
+                match exit_res {
+                    Some(Ok(status)) => {
+                        error!(
+                            %status,
+                            "supervised CAP child process exited unexpectedly; stopping CAP edge so orchestrator replaces this instance"
+                        );
+                        child_crashed_code = Some(unexpected_child_exit_code(status));
+                    }
+                    Some(Err(err)) => {
+                        error!(
+                            error = %err,
+                            "error monitoring supervised CAP child process; stopping CAP edge"
+                        );
+                        child_crashed_code = Some(ExitCode::from(1));
+                    }
+                    None => {}
+                }
+                let _ = shutdown_tx.send(());
+                server.await
+            }
+        }
+    };
 
     gc_task.abort();
     if let Some(poller) = &coherence_poller {
         poller.abort();
     }
 
-    if let Some(sup) = supervisor.as_mut()
+    if child_crashed_code.is_none()
+        && let Some(sup) = supervisor.as_mut()
         && let Err(err) = sup.shutdown().await
     {
         warn!(error = %err, "error while draining supervised CAP child process");
+    }
+
+    if let Some(code) = child_crashed_code {
+        return code;
     }
 
     match serve_result {
@@ -444,6 +495,16 @@ fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
         Some(0) => ExitCode::SUCCESS,
         Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         None => ExitCode::from(1),
+    }
+}
+
+/// Convert an unexpected exit of the supervised CAP child into a strictly non-zero
+/// `ExitCode` so Cloud Foundry / Kubernetes immediately restarts the container instead
+/// of treating an unexpected child exit as clean termination.
+fn unexpected_child_exit_code(status: std::process::ExitStatus) -> ExitCode {
+    match status.code() {
+        Some(0) | None => ExitCode::from(1),
+        Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
     }
 }
 

@@ -364,9 +364,10 @@ async fn handle_xs_request(
         } => {
             state
                 .static_files
-                .serve(
+                .serve_with_original_uri(
                     &local_dir,
                     &rewritten_path,
+                    &path_and_query,
                     &method,
                     req.headers(),
                     cache_control.as_deref(),
@@ -543,9 +544,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let static_dir = tmp.path().join("static");
         std::fs::create_dir_all(static_dir.join("css")).unwrap();
+        std::fs::create_dir_all(static_dir.join("admin-ui")).unwrap();
         std::fs::create_dir_all(static_dir.join("devtoberfest")).unwrap();
         std::fs::create_dir_all(static_dir.join("topics").join("cap")).unwrap();
         std::fs::write(static_dir.join("index.html"), "<h1>Home</h1>").unwrap();
+        std::fs::write(
+            static_dir.join("admin-ui").join("index.html"),
+            "<h1>Admin Shell</h1>",
+        )
+        .unwrap();
         std::fs::write(static_dir.join("css").join("main.css"), "h1{margin:0}").unwrap();
         std::fs::write(
             static_dir.join("devtoberfest").join("index.html"),
@@ -782,6 +789,16 @@ mod tests {
         assert_eq!(r_mcp.status(), StatusCode::OK);
 
         // 7. Fail-closed delegation to Node: xsuaa route, /login, and CSRF-protected POST
+        // Bare `/admin-ui` (falling through to `^(.*)$` static catch-all) MUST 301-redirect to
+        // `/admin-ui/` instead of serving `static/admin-ui/index.html` anonymously with 200 OK.
+        let r_admin_bare = app
+            .clone()
+            .oneshot(Request::get("/admin-ui").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_admin_bare.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(r_admin_bare.headers().get(LOCATION).unwrap(), "/admin-ui/");
+
         let r_admin = app
             .clone()
             .oneshot(

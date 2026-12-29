@@ -8,7 +8,9 @@ use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
 use axum::response::Response;
-use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderValue, IF_NONE_MATCH};
+use http::header::{
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderValue, IF_NONE_MATCH, LOCATION,
+};
 use http::{HeaderMap, Method, StatusCode};
 
 use crate::config::ErrorPage;
@@ -19,6 +21,12 @@ use crate::error::{Result, XsRouterError};
 pub struct StaticFileServer {
     base_dir: PathBuf,
     error_pages: HashMap<u16, PathBuf>,
+}
+
+/// Internal resolution outcome for a static asset request.
+enum ResolvedTarget {
+    File(PathBuf),
+    DirectoryRedirect(String),
 }
 
 impl StaticFileServer {
@@ -45,6 +53,24 @@ impl StaticFileServer {
         local_dir: &str,
         rewritten_path: &str,
     ) -> Result<PathBuf> {
+        match self
+            .resolve_target(local_dir, rewritten_path, rewritten_path, false)
+            .await?
+        {
+            ResolvedTarget::File(path) => Ok(path),
+            ResolvedTarget::DirectoryRedirect(_) => {
+                unreachable!("redirect_bare_dirs=false never returns DirectoryRedirect")
+            }
+        }
+    }
+
+    async fn resolve_target(
+        &self,
+        local_dir: &str,
+        rewritten_path: &str,
+        original_uri: &str,
+        redirect_bare_dirs: bool,
+    ) -> Result<ResolvedTarget> {
         let path_only = rewritten_path.split(['?', '#']).next().unwrap_or("/");
 
         let decoded = percent_decode_strict(path_only)
@@ -89,10 +115,34 @@ impl StaticFileServer {
             candidate.push(seg);
         }
 
-        // If the candidate is a directory, look for `index.html` inside it.
+        // If the candidate is a directory:
+        // - Verify canonical path stays inside `canonical_root` first (blocks escaping symlinks).
+        // - Match Node `serve-static` (`@sap/approuter`): when a directory is requested without
+        //   a trailing slash, issue a 301 redirect to `<original_path>/` instead of serving
+        //   `<dir>/index.html` directly. That preserves relative `./` asset resolution AND
+        //   prevents bare `/<protected-dir>` requests falling through to an anonymous static
+        //   catch-all from bypassing `^/<protected-dir>/(.*)$` XSUAA routes.
         if let Ok(meta) = tokio::fs::metadata(&candidate).await
             && meta.is_dir()
         {
+            let canonical_dir = tokio::fs::canonicalize(&candidate).await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    XsRouterError::NotFound(candidate.clone())
+                } else {
+                    XsRouterError::Io {
+                        context: format!("canonicalizing static dir {}", candidate.display()),
+                        source: e,
+                    }
+                }
+            })?;
+            if !canonical_dir.starts_with(&canonical_root) {
+                return Err(XsRouterError::PathTraversal(rewritten_path.to_string()));
+            }
+            if redirect_bare_dirs && !path_only.ends_with('/') {
+                let loc = canonical_dir_redirect_location(original_uri)
+                    .ok_or_else(|| XsRouterError::PathTraversal(original_uri.to_string()))?;
+                return Ok(ResolvedTarget::DirectoryRedirect(loc));
+            }
             candidate.push("index.html");
         }
 
@@ -126,12 +176,13 @@ impl StaticFileServer {
             return Err(XsRouterError::NotFound(canonical_file));
         }
 
-        Ok(canonical_file)
+        Ok(ResolvedTarget::File(canonical_file))
     }
 
-    /// Serve a static asset for `local_dir` and `rewritten_path`, handling `ETag`/`If-None-Match`
-    /// (`304 Not Modified`), `Cache-Control`, `HEAD`, path-traversal rejection (`403 Forbidden`),
-    /// and custom `404` `errorPage` fallback.
+    /// Serve a static asset for `local_dir` and `rewritten_path`, handling trailing-slash
+    /// directory redirects (`301 Moved Permanently`), `ETag`/`If-None-Match` (`304 Not Modified`),
+    /// `Cache-Control`, `HEAD`, path-traversal rejection (`403 Forbidden`), and custom `404`
+    /// `errorPage` fallback.
     pub async fn serve(
         &self,
         local_dir: &str,
@@ -140,8 +191,36 @@ impl StaticFileServer {
         req_headers: &HeaderMap,
         cache_control: Option<&str>,
     ) -> Response {
-        let file_path = match self.resolve_safe_path(local_dir, rewritten_path).await {
-            Ok(p) => p,
+        self.serve_with_original_uri(
+            local_dir,
+            rewritten_path,
+            rewritten_path,
+            method,
+            req_headers,
+            cache_control,
+        )
+        .await
+    }
+
+    /// Like [`Self::serve`], using `original_uri` (the client's pre-rewrite path and query)
+    /// when constructing `301 Moved Permanently` trailing-slash directory redirects.
+    pub async fn serve_with_original_uri(
+        &self,
+        local_dir: &str,
+        rewritten_path: &str,
+        original_uri: &str,
+        method: &Method,
+        req_headers: &HeaderMap,
+        cache_control: Option<&str>,
+    ) -> Response {
+        let file_path = match self
+            .resolve_target(local_dir, rewritten_path, original_uri, true)
+            .await
+        {
+            Ok(ResolvedTarget::File(p)) => p,
+            Ok(ResolvedTarget::DirectoryRedirect(location)) => {
+                return directory_redirect_response(&location);
+            }
             Err(XsRouterError::PathTraversal(_)) => {
                 return plain_response(StatusCode::FORBIDDEN, "Forbidden");
             }
@@ -344,6 +423,44 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn canonical_dir_redirect_location(original_uri: &str) -> Option<String> {
+    let without_fragment = original_uri.split('#').next().unwrap_or("/");
+    let (raw_path, query) = match without_fragment.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_fragment, None),
+    };
+
+    // Collapse leading slashes to a single `/` (matches `serve-static`'s
+    // `collapseLeadingSlashes` and prevents protocol-relative `//host/` redirects).
+    let trimmed = raw_path.trim_start_matches('/');
+    let mut loc = String::with_capacity(trimmed.len() + 2 + query.map_or(0, |q| q.len() + 1));
+    loc.push('/');
+    loc.push_str(trimmed);
+    if !loc.ends_with('/') {
+        loc.push('/');
+    }
+    if let Some(q) = query {
+        loc.push('?');
+        loc.push_str(q);
+    }
+
+    // Reject control characters / CR / LF before building the Location header.
+    HeaderValue::from_str(&loc).ok()?;
+    Some(loc)
+}
+
+fn directory_redirect_response(location: &str) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(CONTENT_LENGTH, "0");
+    if let Ok(val) = HeaderValue::from_str(location) {
+        builder = builder.header(LOCATION, val);
+    }
+    builder
+        .body(Body::empty())
+        .unwrap_or_else(|_| plain_response(StatusCode::MOVED_PERMANENTLY, ""))
+}
+
 fn plain_response(status: StatusCode, body: &str) -> Response {
     Response::builder()
         .status(status)
@@ -464,5 +581,91 @@ mod tests {
                 "expected 403 Forbidden for traversal attempt {attack}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn redirects_bare_directory_requests_to_trailing_slash_matching_serve_static() {
+        let tmp = tempfile::tempdir().unwrap();
+        let static_dir = tmp.path().join("static");
+        std::fs::create_dir_all(static_dir.join("admin-ui")).unwrap();
+        std::fs::write(static_dir.join("index.html"), "<h1>Root</h1>").unwrap();
+        std::fs::write(
+            static_dir.join("admin-ui").join("index.html"),
+            "<h1>Admin Console</h1>",
+        )
+        .unwrap();
+
+        let server = StaticFileServer::new(tmp.path(), &[]);
+
+        // Bare directory -> 301 to /admin-ui/ (never leaks index.html or public Cache-Control)
+        let bare = server
+            .serve(
+                "static",
+                "/admin-ui",
+                &Method::GET,
+                &HeaderMap::new(),
+                Some("public, max-age=60"),
+            )
+            .await;
+        assert_eq!(bare.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(bare.headers().get(LOCATION).unwrap(), "/admin-ui/");
+        assert!(bare.headers().get(CACHE_CONTROL).is_none());
+        let bare_body = bare.into_body().collect().await.unwrap().to_bytes();
+        assert!(bare_body.is_empty());
+
+        // Bare directory with query string -> preserves query string
+        let with_query = server
+            .serve(
+                "static",
+                "/admin-ui?from=bookmark",
+                &Method::GET,
+                &HeaderMap::new(),
+                None,
+            )
+            .await;
+        assert_eq!(with_query.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            with_query.headers().get(LOCATION).unwrap(),
+            "/admin-ui/?from=bookmark"
+        );
+
+        // With trailing slash -> 200 OK serving index.html
+        let slashed = server
+            .serve(
+                "static",
+                "/admin-ui/",
+                &Method::GET,
+                &HeaderMap::new(),
+                None,
+            )
+            .await;
+        assert_eq!(slashed.status(), StatusCode::OK);
+        let body = slashed.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"<h1>Admin Console</h1>");
+
+        // Root `/` already ends with `/` -> 200 OK serving root index.html
+        let root = server
+            .serve("static", "/", &Method::GET, &HeaderMap::new(), None)
+            .await;
+        assert_eq!(root.status(), StatusCode::OK);
+
+        // Explicit file rewrite (e.g. /ontology -> /admin-ui/index.html) -> 200 OK, no redirect
+        let rewritten_file = server
+            .serve_with_original_uri(
+                "static",
+                "/admin-ui/index.html",
+                "/ontology",
+                &Method::GET,
+                &HeaderMap::new(),
+                None,
+            )
+            .await;
+        assert_eq!(rewritten_file.status(), StatusCode::OK);
+
+        // Leading multiple slashes are collapsed so Location can never be protocol-relative
+        assert_eq!(
+            canonical_dir_redirect_location("//admin-ui?x=1").as_deref(),
+            Some("/admin-ui/?x=1")
+        );
     }
 }

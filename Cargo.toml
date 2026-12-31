@@ -71,6 +71,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
 rsa = { version = "0.10", features = ["getrandom"] }
 aes-gcm = "0.11"
+hmac = "0.13"
 sha2 = "0.11"
 base64 = "0.22"
 rand = "0.10"
@@ -88,12 +89,22 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 fast_image_resize = { version = "6", features = ["image"] }
 webp = "0.3"
 
-# SQL & SPARQL AST guards (Phase 3b)
+# SQL & SPARQL AST guards, RDF/XML/RSS/HTML5 parsers (Phase 3b)
 sqlparser = "0.64"
 spargebra = "0.4"
+oxrdf = "0.3"
+oxttl = "0.2"
+oxrdfxml = "0.2"
+quick-xml = "0.42"
+ammonia = "4"
+
+# HTML parsing & off-heap archive/spreadsheet exports (Phase 3c)
+scraper = { version = "0.29", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+rust_xlsxwriter = { version = "0.108", default-features = false }
 
 # Node.js N-API native addon bridge (Phase 3b)
-napi = { version = "3", default-features = false, features = ["napi8"] }
+napi = { version = "3", default-features = false, features = ["napi8", "async"] }
 napi-derive = "3"
 napi-build = "2"
 

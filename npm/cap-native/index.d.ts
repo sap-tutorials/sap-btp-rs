@@ -282,3 +282,379 @@ export function findExploreBfsPath(
   maxDepth?: number,
   skipTransitTypes?: string[]
 ): ExploreBfsPath | null;
+
+export interface SqlRewriteOptions {
+  /** Optional allowlist of permitted table or view identifiers (case-insensitive; local CTEs allowed). */
+  allowedTables?: string[];
+  /** Override default blocked system schemas (`SYS`, `SYS_BIC`, `PUBLIC`, `INFORMATION_SCHEMA`, ...). */
+  blockedSchemas?: string[];
+  /** Optional per-table column allowlist (`{ TableName: ['col1', 'col2'] }`). */
+  allowedColumns?: Record<string, string[]>;
+  /** Optional per-table column denylist (`{ TableName: ['secret_col'] }`). */
+  disallowedColumns?: Record<string, string[]>;
+  /** Optional case-insensitive allowlist of permitted scalar/aggregate/table functions. */
+  allowedFunctions?: string[];
+  /** Override default blocked HANA special registers (`SYSTEM_USER`, `CURRENT_USER`, `SESSION_USER`, ...). */
+  blockedRegisters?: string[];
+  /** Permit nested subqueries (defaults to `true`). */
+  allowSubqueries?: boolean;
+  /** Maximum allowed `LIMIT` (clamped in-place; defaults to `10000`; set `0` to disable). */
+  maxLimit?: number;
+  /** Default outer `LIMIT` injected when absent (set `0` to disable). */
+  defaultLimit?: number;
+  /** Maximum SQL character length (defaults to `16384`; set `0` to disable). */
+  maxLength?: number;
+}
+
+export interface SqlRewriteResult {
+  /** `true` when the query AST passed all validation policies. */
+  valid: boolean;
+  /** Alias of `valid`. */
+  allowed: boolean;
+  /** Diagnostic rejection message when `valid` is `false`. */
+  reason?: string;
+  /** Canonical SQL re-emitted directly from the validated `sqlparser` AST. */
+  canonicalSql?: string;
+  /** Deduplicated physical table/view identifiers referenced outside local CTEs. */
+  tablesReferenced: string[];
+  /** Top-level projected column names or aliases (empty for `SELECT *`). */
+  selectedColumns: string[];
+  /** Whether the rewritten outer query has a `LIMIT` / `FETCH FIRST` / `TOP` clause. */
+  hasLimit: boolean;
+  /** Effective numeric `LIMIT` applied to the outer query after clamping/injection. */
+  appliedLimit?: number;
+}
+
+export interface SparqlRewriteOptions {
+  /** Permit `SERVICE <...>` federation clauses (defaults to `false` to block SSRF). */
+  allowServiceFederation?: boolean;
+  /** Permit `ASK` queries (defaults to `true`). */
+  allowAsk?: boolean;
+  /** Permit `CONSTRUCT` queries (defaults to `true`). */
+  allowConstruct?: boolean;
+  /** Permit `DESCRIBE` queries (defaults to `false`). */
+  allowDescribe?: boolean;
+  /** Permit unbounded `*` / `+` transitive property paths (defaults to `false`). */
+  allowUnboundedPaths?: boolean;
+  /** Optional allowlist of named-graph IRIs permitted in `GRAPH`, `FROM`, and `FROM NAMED`. */
+  allowedGraphs?: string[];
+  /** Optional default graph IRIs injected as `FROM <iri>` / `FROM NAMED <iri>`. */
+  defaultFromGraphs?: string[];
+  /** Maximum total triple patterns across BGPs, paths, and nested patterns (defaults to `30`; `0` disables). */
+  maxTriplePatterns?: number;
+  /** Maximum `LIMIT` clamped/injected on root and nested subqueries (defaults to `100`; `0` disables). */
+  maxLimit?: number;
+  /** Maximum allowed `OFFSET` (defaults to `10000`; `0` disables). */
+  maxOffset?: number;
+  /** Maximum SPARQL input length (defaults to `16000`; `0` disables). */
+  maxLength?: number;
+}
+
+export interface SparqlRewriteResult {
+  /** `true` when the SPARQL 1.1 AST passed all validation policies. */
+  valid: boolean;
+  /** Alias of `valid`. */
+  allowed: boolean;
+  /** Detected SPARQL query kind (`"SELECT"`, `"ASK"`, `"CONSTRUCT"`, `"DESCRIBE"`). */
+  queryKind?: 'SELECT' | 'ASK' | 'CONSTRUCT' | 'DESCRIBE' | string;
+  /** Diagnostic rejection message when `valid` is `false`. */
+  reason?: string;
+  /** Machine-readable rejection code when `valid` is `false`. */
+  errorCode?: string;
+  /** Canonical SPARQL 1.1 query re-emitted directly from the validated `spargebra` AST. */
+  rewrittenSparql?: string;
+  /** Whether the rewritten top-level query specifies a `LIMIT` clause. */
+  hasLimit: boolean;
+  /** Original top-level `LIMIT` before clamping/injection, if present. */
+  originalLimit?: number;
+  /** Effective top-level `LIMIT` applied after clamping/injection, if any. */
+  appliedLimit?: number;
+  /** Total triple patterns counted across all BGPs, paths, and nested clauses. */
+  triplePatternCount: number;
+  /** Whether a `SERVICE` federation clause appeared anywhere in the algebra tree. */
+  hasServiceClause: boolean;
+}
+
+export interface RdfTerm {
+  termType: 'NamedNode' | 'BlankNode' | 'Literal' | string;
+  value: string;
+  language?: string;
+  datatype?: string;
+}
+
+export interface RdfQuad {
+  subject: RdfTerm;
+  predicate: RdfTerm;
+  object: RdfTerm;
+  graph?: RdfTerm;
+}
+
+export interface RdfParseResult {
+  quads: RdfQuad[];
+  prefixes: Record<string, string>;
+}
+
+export interface RdfConvertResult {
+  output: string;
+  quadCount: number;
+  prefixes: Record<string, string>;
+}
+
+export interface RssItem {
+  title: string;
+  link: string;
+  publishedAt?: string;
+  description?: string;
+  author?: string;
+  language?: string;
+  guid?: string;
+  categories: string[];
+}
+
+export interface SanitizeHtmlOptions {
+  /** Permit raster `data:image/(png|jpeg|gif|webp)` URLs on `<img src>` (default: `false`; SVG always blocked). */
+  allowDataUrls?: boolean;
+  /** Optional override for allowlisted HTTPS iframe hostnames. */
+  allowedIframeHostnames?: string[];
+  /** Rewrite allowlisted `<iframe src="...">` to `data-src="..."` + `class="lazy-embed"` (default: `false`). */
+  lazyEmbedIframes?: boolean;
+}
+
+/**
+ * Validate and canonically rewrite a single read-only `SELECT` SQL query via `sqlparser` AST,
+ * enforcing table/column/function allowlists, HANA special register blocks, and `LIMIT` clamping/injection.
+ */
+export function validateAndRewriteSelectSql(
+  sql: string,
+  options?: SqlRewriteOptions
+): SqlRewriteResult;
+
+/**
+ * Validate and canonically rewrite a read-only SPARQL 1.1 query via `spargebra` AST,
+ * enforcing graph allowlists, triple-pattern/path/offset/limit caps, and `FROM <iri>` injection.
+ */
+export function validateAndRewriteReadonlySparql(
+  sparql: string,
+  options?: SparqlRewriteOptions
+): SparqlRewriteResult;
+
+/**
+ * Parse an RDF document (`'ttl'`, `'nt'`, `'jsonld'`, or `'owl'`) into deduplicated quads
+ * and namespace prefixes (XXE-proof, pure-Rust).
+ */
+export function parseRdfQuads(input: string, format: string): RdfParseResult;
+
+/**
+ * Convert an RDF document between `'ttl'`, `'nt'`, `'jsonld'`, and `'owl'` (RDF/XML).
+ */
+export function convertRdfFormat(
+  input: string,
+  fromFormat: string,
+  toFormat: string,
+  prefixes?: Record<string, string>
+): RdfConvertResult;
+
+/**
+ * Stream-parse RSS 2.0 `<item>` blocks via `quick-xml` (zero regex backtracking).
+ */
+export function parseRssXml(xml: string): RssItem[];
+
+/**
+ * Sanitize tutorial HTML/Markdown fragment via HTML5 allowlist parser (`ammonia`/`html5ever`),
+ * preserving semantic tags, allowlisted HTTPS iframes, Hugo shortcodes, and author pseudo-tags.
+ */
+export function sanitizeTutorialHtml(
+  html: string,
+  options?: SanitizeHtmlOptions
+): string;
+
+/**
+ * Strip dangerous subtrees (`<script>`, `<style>`, `<iframe>`, `<svg>`, `<math>`, etc.) and
+ * all HTML tags via HTML5 parser, remove ASCII control chars, and encode residual angle brackets.
+ */
+export function stripHtmlToText(input: string): string;
+
+// =============================================================================
+// Secret Redactor (Item #4)
+// =============================================================================
+
+export interface SecretRedactionOptions {
+  /** Preserve leading horizontal indentation per line (defaults to `true`). */
+  preserveIndentation?: boolean;
+  /** Enable Shannon-entropy redaction of unstructured high-entropy tokens (defaults to `false`). */
+  redactHighEntropy?: boolean;
+  /** Alias for `redactHighEntropy`. */
+  checkHighEntropy?: boolean;
+  /** Enable Luhn-validated payment-card redaction (defaults to `false`). */
+  redactPaymentCards?: boolean;
+  /** Alias for `redactPaymentCards`. */
+  checkPaymentCards?: boolean;
+}
+
+export interface SecretRedactionRecord {
+  /** Stable rule identifier (e.g. `"jwt_token"`, `"pem_or_ssh_key"`, `"internal_sap_host"`). */
+  id: string;
+  /** Human-readable rule label. */
+  label: string;
+  /** Number of matches redacted by this rule. */
+  count: number;
+}
+
+export interface SecretRedactionResult {
+  /** Normalized and redacted text. */
+  text: string;
+  /** Per-rule redaction counts (empty when nothing was redacted). */
+  redactions: SecretRedactionRecord[];
+}
+
+/**
+ * Normalize control/invisible Unicode chars and redact secrets, credentials, and internal
+ * SAP corporate hosts using a single-pass linear-time `RegexSet` pre-filter.
+ */
+export function redactSecrets(
+  text: string,
+  options?: SecretRedactionOptions
+): SecretRedactionResult;
+
+// =============================================================================
+// DNS-Pinning SSRF-Hardened Fetch (Item #5)
+// =============================================================================
+
+export interface SafeFetchOptions {
+  /** Allowed URL protocols (defaults to `["https:"]`). */
+  allowedProtocols?: string[];
+  /** Optional case-insensitive hostname allowlist. */
+  allowedHosts?: string[];
+  /** Maximum number of `3xx` redirects to follow (defaults to `3`). */
+  maxRedirects?: number;
+  /** Per-hop request timeout in milliseconds (defaults to `10000`). */
+  timeoutMs?: number;
+  /** Maximum response body size in bytes (defaults to `10485760` = 10 MiB). */
+  maxBodyBytes?: number;
+  /** HTTP method (defaults to `"GET"`). */
+  method?: string;
+  /** Optional request headers. */
+  headers?: Record<string, string>;
+  /** Optional request body buffer. */
+  body?: Buffer;
+}
+
+export interface SafeFetchResponse {
+  /** HTTP status code. */
+  status: number;
+  /** Final URL after any validated redirects. */
+  finalUrl: string;
+  /** Lowercased response headers. */
+  headers: Record<string, string>;
+  /** Response body bytes. */
+  body: Buffer;
+}
+
+/**
+ * Return `true` when `host` is a literal private, loopback, link-local, CGNAT, ULA,
+ * multicast, unspecified, documentation, reserved, or IPv4-mapped private IPv6 address.
+ */
+export function isPrivateIpAddress(host: string): boolean;
+
+/**
+ * Execute an SSRF-hardened, DNS-pinning outbound HTTP request with per-hop redirect validation
+ * and bounded streaming body size.
+ */
+export function safeFetchUrl(
+  url: string,
+  options?: SafeFetchOptions
+): Promise<SafeFetchResponse>;
+
+// =============================================================================
+// Pure-Rust Tutorial Step Slicer (Item #7)
+// =============================================================================
+
+export interface StepCodeBlock {
+  language?: string;
+  code: string;
+}
+
+export interface StepImage {
+  src: string;
+  alt?: string;
+}
+
+export interface StepOptionVariant {
+  label: string;
+  html: string;
+  plainText: string;
+}
+
+export interface StepOptionGroup {
+  group: string;
+  variants: StepOptionVariant[];
+}
+
+export interface StepTroubleshootEntry {
+  title?: string;
+  text: string;
+}
+
+export interface SlicedTutorialStep {
+  stepNumber: number;
+  title: string;
+  html: string;
+  plainText: string;
+  codeBlocks: StepCodeBlock[];
+  images: StepImage[];
+  optionGroups: StepOptionGroup[];
+  troubleshootEntries: StepTroubleshootEntry[];
+}
+
+export interface SlicedTutorialResult {
+  totalSteps: number;
+  steps: SlicedTutorialStep[];
+}
+
+/**
+ * Bounded-gunzip (25 MiB cap) and parse Hugo-rendered tutorial HTML via `scraper`/`html5ever`
+ * into structured step HTML, plain text, code blocks, images, option groups, and troubleshoot entries.
+ */
+export function sliceTutorialSteps(gzBuffer: Buffer): SlicedTutorialResult;
+
+// =============================================================================
+// Graph Cycle Detector & Off-Heap CSV-ZIP / XLSX Exporters (Item #11)
+// =============================================================================
+
+export interface CycleEdge {
+  id: string;
+  source: string;
+  target: string;
+  predicate?: string;
+  confidence: number;
+}
+
+export interface GraphCyclesResult {
+  cycles: CycleEdge[][];
+  weakestEdges: string[];
+}
+
+export interface CsvZipEntry {
+  fileName: string;
+  headers: string[];
+  rows: string[][];
+}
+
+/**
+ * Iterative dense-`u32` directed graph cycle detector with deterministic weakest-edge selection.
+ */
+export function findGraphCycles(edges: CycleEdge[]): GraphCyclesResult;
+
+/**
+ * Build an off-heap Deflate-compressed ZIP archive containing RFC-4180 CSV files.
+ */
+export function buildCsvZip(files: CsvZipEntry[]): Buffer;
+
+/**
+ * Build an off-heap Excel `.xlsx` analytics workbook with a bold header row.
+ */
+export function buildAnalyticsXlsx(
+  sheetName: string,
+  headers: string[],
+  rows: string[][]
+): Buffer;

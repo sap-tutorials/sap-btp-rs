@@ -157,6 +157,86 @@ assert.ok(bfsPath);
 assert.equal(bfsPath.vertices.length, 2);
 assert.equal(bfsPath.edges.length, 1);
 
+// 6e. Wave-2 SQL & SPARQL canonical rewriters (Item #1)
+const sqlRewrite = capNative.validateAndRewriteSelectSql(
+  'SELECT slug FROM Tutorials LIMIT 999',
+  {
+    allowedTables: ['Tutorials'],
+    allowedColumns: { Tutorials: ['slug'] },
+    maxLimit: 50,
+  }
+);
+assert.equal(sqlRewrite.valid, true);
+assert.ok(sqlRewrite.canonicalSql?.includes('LIMIT 50'));
+assert.equal(capNative.validateAndRewriteSelectSql('SELECT SYSTEM_USER FROM Tutorials').valid, false);
+
+const sparqlGraph = 'https://developers.sap.com/kg/ontology/core';
+const sparqlRewrite = capNative.validateAndRewriteReadonlySparql(
+  'SELECT ?s WHERE { ?s <http://example.org/p> ?o }',
+  {
+    allowedGraphs: [sparqlGraph],
+    defaultFromGraphs: [sparqlGraph],
+    maxLimit: 25,
+  }
+);
+assert.equal(sparqlRewrite.valid, true);
+assert.ok(sparqlRewrite.rewrittenSparql?.includes(`FROM <${sparqlGraph}>`));
+assert.ok(sparqlRewrite.rewrittenSparql?.includes('LIMIT 25'));
+
+// 6f. Wave-2 RDF, RSS, HTML5 sanitizer & comment stripper (Item #3)
+const ttlSrc = '@prefix ex: <https://example.org/> .\nex:a ex:b "hello"@en .';
+const rdfQuads = capNative.parseRdfQuads(ttlSrc, 'ttl');
+assert.equal(rdfQuads.quads.length, 1);
+const rdfJsonLd = capNative.convertRdfFormat(ttlSrc, 'ttl', 'jsonld');
+assert.equal(rdfJsonLd.quadCount, 1);
+assert.ok(rdfJsonLd.output.includes('"@graph"'));
+
+const rssItems = capNative.parseRssXml(
+  '<rss><channel><language>en</language><item><title>Hi</title><link>https://example.org/1</link><category>CAP</category></item></channel></rss>'
+);
+assert.equal(rssItems.length, 1);
+assert.equal(rssItems[0].language, 'en');
+
+const cleanHtml = capNative.sanitizeTutorialHtml(
+  '<p>Safe</p><script>alert(1)</script>{{< tut-ui "Go" >}}'
+);
+assert.ok(cleanHtml.includes('<p>Safe</p>'));
+assert.ok(!cleanHtml.includes('alert(1)'));
+assert.ok(cleanHtml.includes('{{< tut-ui "Go" >}}'));
+assert.equal(capNative.stripHtmlToText('<b>Hi</b><script>bad()</script>'), 'Hi');
+
+// 6g. Wave-2 single-pass secret redactor, private-IP check, step slicer, cycles, exports (Items #4, #5, #7, #11)
+const redacted = capNative.redactSecrets(
+  'host build.wdf.sap.corp password=mySecretValue123',
+  { checkHighEntropy: true, checkPaymentCards: true, preserveIndentation: true }
+);
+assert.equal(redacted.text, 'host {{SAP_SYSTEM_HOST}} password=[REDACTED_SECRET]');
+assert.equal(redacted.redactions.length, 2);
+
+assert.equal(capNative.isPrivateIpAddress('169.254.169.254'), true);
+assert.equal(capNative.isPrivateIpAddress('::ffff:7f00:1'), true);
+assert.equal(capNative.isPrivateIpAddress('1.1.1.1'), false);
+
+const sliced = capNative.sliceTutorialSteps(gzHtml);
+assert.equal(sliced.totalSteps, 1);
+assert.equal(sliced.steps[0].stepNumber, 1);
+assert.ok(sliced.steps[0].plainText.includes('Run cds & test.'));
+
+const cycles = capNative.findGraphCycles([
+  { id: 'e1', source: 'a', target: 'b', confidence: 0.9 },
+  { id: 'e2', source: 'b', target: 'a', confidence: 0.2 },
+]);
+assert.equal(cycles.cycles.length, 1);
+assert.deepEqual(cycles.weakestEdges, ['e2']);
+
+const zipBuf = capNative.buildCsvZip([
+  { name: 'report.csv', headers: ['id', 'name'], rows: [['1', 'CAP, "Rust"']] },
+]);
+assert.ok(Buffer.isBuffer(zipBuf) && zipBuf.length > 4 && zipBuf[0] === 0x50 && zipBuf[1] === 0x4b);
+
+const xlsxBuf = capNative.buildAnalyticsXlsx('Summary', ['slug', 'views'], [['cap-intro', '42']]);
+assert.ok(Buffer.isBuffer(xlsxBuf) && xlsxBuf.length > 4 && xlsxBuf[0] === 0x50 && xlsxBuf[1] === 0x4b);
+
 // 7. Micro-benchmark (5,000 calls across all 3 engines directly from Node.js!)
 const N = 5000;
 const tMem = performance.now();

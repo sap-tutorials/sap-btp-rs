@@ -25,6 +25,8 @@ use tokio::sync::Semaphore;
 use crate::blob_store::{BlobLookup, BlobStore, StoredBlob};
 use crate::config::{BlobRouteConfig, CapEdgeConfig, ProxyCacheRule};
 use crate::error::{CapEdgeError, Result};
+use crate::graphql_guard::inspect_graphql_request;
+use crate::json_waf::inspect_json_request;
 use crate::media_access::{
     DEFAULT_MEDIA_ACCESS_CACHE_MAX_ENTRIES, DEFAULT_MEDIA_ACCESS_CACHE_TTL_SECS, MediaAccessConfig,
     MediaAccessDecision, MediaAccessStore, evaluate_public_media_access, parse_media_url,
@@ -114,6 +116,10 @@ pub struct EdgeStats {
     pub blob_store_enabled: bool,
     /// Whether a distributed rate-limit backend (e.g. Redis) is attached.
     pub distributed_rate_limit_enabled: bool,
+    /// Whether the pre-V8 streaming JSON-shape WAF (`[json_waf]`) is enabled.
+    pub json_waf_enabled: bool,
+    /// Whether the pre-V8 GraphQL guard (`[graphql_guard]`) is enabled.
+    pub graphql_guard_enabled: bool,
 }
 
 struct CapEdgeInner {
@@ -402,6 +408,16 @@ impl CapEdge {
                     key: canonical.clone(),
                 };
                 self.inner.cache.invalidate(&cache_key).await;
+                if let Some(prefix) = &route.key_prefix
+                    && !canonical.starts_with(prefix.as_str())
+                {
+                    let prefixed = CacheKey {
+                        generation,
+                        route_index: *route_index,
+                        key: format!("{prefix}{canonical}"),
+                    };
+                    self.inner.cache.invalidate(&prefixed).await;
+                }
             }
         }
     }
@@ -516,6 +532,8 @@ impl CapEdge {
             rate_limit_rules: self.inner.rate_limiter.rule_count(),
             blob_store_enabled: self.inner.blob_store.is_some(),
             distributed_rate_limit_enabled: self.inner.rate_limiter.has_distributed_backend(),
+            json_waf_enabled: self.inner.config.json_waf.enabled,
+            graphql_guard_enabled: self.inner.config.graphql_guard.enabled,
         }
     }
 
@@ -764,7 +782,10 @@ impl CapEdge {
         }
 
         let is_head = req.method() == Method::HEAD;
-        let content_type = format_content_type(&blob.mime_type);
+        let effective_mime = route
+            .resolve_mime_override(&lookup_key)
+            .unwrap_or(blob.mime_type.as_str());
+        let content_type = format_content_type(effective_mime);
         let client_accepts_gzip = accepts_gzip(req.headers());
 
         // 5. Zero-gunzip fast-path: serve stored gzip bytes verbatim when client accepts gzip.
@@ -1029,6 +1050,26 @@ async fn handle_edge_request(State(edge): State<CapEdge>, req: Request) -> Respo
         );
         return too_many_requests_response(retry_after_secs);
     }
+
+    // Step 1.2: Pre-V8 streaming JSON-shape WAF ([json_waf]) for POST/PUT/PATCH JSON payloads.
+    let req = if edge.inner.config.json_waf.enabled {
+        match inspect_json_request(req, &edge.inner.config.json_waf).await {
+            Ok(req) => req,
+            Err(resp) => return resp,
+        }
+    } else {
+        req
+    };
+
+    // Step 1.3: Pre-V8 GraphQL depth / complexity / introspection guard ([graphql_guard]).
+    let req = if edge.inner.config.graphql_guard.enabled {
+        match inspect_graphql_request(req, &edge.inner.config.graphql_guard).await {
+            Ok(req) => req,
+            Err(resp) => return resp,
+        }
+    } else {
+        req
+    };
 
     // Step 1.5: Native Rust `/content/media-access` public media authorization fast-path.
     if *req.method() == Method::GET
@@ -3276,6 +3317,735 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK);
             assert!(r.headers().get(HEADER_CONTENT_SOURCE).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn json_waf_enforces_size_depth_keys_array_malformed_and_forwards_exact_bytes() {
+        use crate::json_waf::JsonWafConfig;
+        use wiremock::matchers::body_string;
+
+        let upstream = MockServer::start().await;
+        let exact_mcp_body =
+            "  { \"jsonrpc\" : \"2.0\", \"method\" : \"tools/list\", \"id\" : 1 }  ";
+        let exact_a2a_body = r#"{"task":{"id":"t1"},"items":[1,2,3]}"#;
+        let exact_chat_body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+
+        Mock::given(method("POST"))
+            .and(path("/mcp/v1"))
+            .and(body_string(exact_mcp_body))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":"mcp"}"#))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/a2a/task"))
+            .and(body_string(exact_a2a_body))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":"a2a"}"#))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/chat/stream"))
+            .and(body_string(exact_chat_body))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":"chat"}"#))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        // Non-JSON Content-Type on a protected path and unmatched paths pass through untouched.
+        Mock::given(method("POST"))
+            .and(path("/mcp/raw"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("raw-ok"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/odata/v4/Books"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("odata-ok"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        let mut cfg = base_config();
+        cfg.json_waf = JsonWafConfig {
+            enabled: true,
+            path_prefixes: vec!["/mcp".into(), "/a2a".into(), "/chat/stream".into()],
+            max_body_bytes: 128,
+            max_depth: 3,
+            max_keys: 6,
+            max_array_len: 3,
+        };
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_upstream_only(cfg, proxy).unwrap();
+        assert!(edge.stats().json_waf_enabled);
+        let app = edge.router();
+
+        // 1. Content-Length pre-check -> 413 without hitting upstream
+        let r_clen = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp/v1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_LENGTH, "99999")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_clen.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let j_clen: serde_json::Value =
+            serde_json::from_slice(&r_clen.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            j_clen,
+            serde_json::json!({ "error": "payload_too_large", "maxBytes": 128 })
+        );
+
+        // 2. Streaming body without Content-Length exceeding max_body_bytes -> 413
+        let oversized = format!(r#"{{"x":"{}"}}"#, "a".repeat(200));
+        let r_stream = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp/v1")
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_stream.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. Depth violation (depth 4 > 3) -> 400 reason="depth"
+        let r_depth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp/v1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"a":{"b":{"c":{"d":1}}}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_depth.status(), StatusCode::BAD_REQUEST);
+        let j_depth: serde_json::Value =
+            serde_json::from_slice(&r_depth.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            j_depth,
+            serde_json::json!({ "error": "invalid_body_shape", "reason": "depth" })
+        );
+
+        // 4. Keys violation (7 > 6) -> 400 reason="keys"
+        let r_keys = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp/v1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_keys.status(), StatusCode::BAD_REQUEST);
+        let j_keys: serde_json::Value =
+            serde_json::from_slice(&r_keys.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            j_keys,
+            serde_json::json!({ "error": "invalid_body_shape", "reason": "keys" })
+        );
+
+        // 5. Array length violation (4 > 3) -> 400 reason="array"
+        let r_arr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/a2a/task")
+                    .header(header::CONTENT_TYPE, "application/problem+json")
+                    .body(Body::from(r#"{"a":[1,2,3,4]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_arr.status(), StatusCode::BAD_REQUEST);
+        let j_arr: serde_json::Value =
+            serde_json::from_slice(&r_arr.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            j_arr,
+            serde_json::json!({ "error": "invalid_body_shape", "reason": "array" })
+        );
+
+        // 6. Malformed JSON -> 400 error="invalid_json"
+        let r_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/chat/stream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{not-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+        let j_bad: serde_json::Value =
+            serde_json::from_slice(&r_bad.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j_bad, serde_json::json!({ "error": "invalid_json" }));
+
+        // 7. Valid POST /mcp, PUT /a2a (+json), PATCH /chat/stream forward EXACT buffered bytes!
+        let r_ok_mcp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp/v1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(exact_mcp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok_mcp.status(), StatusCode::OK);
+
+        let r_ok_a2a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/a2a/task")
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/vnd.a2a+json; charset=utf-8",
+                    )
+                    .body(Body::from(exact_a2a_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok_a2a.status(), StatusCode::OK);
+
+        let r_ok_chat = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/chat/stream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(exact_chat_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok_chat.status(), StatusCode::OK);
+
+        // 8. Non-JSON Content-Type & unmatched path pass through untouched.
+        let r_raw = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp/raw")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from("[[[[[[[[[[not json at all"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_raw.status(), StatusCode::OK);
+
+        let r_odata = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/odata/v4/Books")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"a":{"b":{"c":{"d":1}}}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_odata.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn graphql_guard_enforces_depth_complexity_introspection_across_post_json_raw_and_get() {
+        use crate::graphql_guard::GraphqlGuardConfig;
+        use wiremock::matchers::body_string;
+
+        let upstream = MockServer::start().await;
+        let valid_json_body = r#"{"query":"query { tutorials { __typename slug } }"}"#;
+        let valid_raw_gql = "query { tutorials { slug title } }";
+        let auth_introspection_body = r#"{"query":"{ __schema { types { name } } }"}"#;
+
+        Mock::given(method("POST"))
+            .and(path("/graphql/public"))
+            .and(body_string(valid_json_body))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"data":{"tutorials":[]}}"#),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/graphql/public"))
+            .and(body_string(valid_raw_gql))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"data":{"tutorials":[]}}"#),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/graphql/public"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"data":{"tutorials":[]}}"#),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string(auth_introspection_body))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":{"__schema":{}}}"#))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        let mut cfg = base_config();
+        cfg.graphql_guard = GraphqlGuardConfig {
+            enabled: true,
+            public_paths: vec!["/graphql/public".into()],
+            auth_paths: vec!["/graphql".into()],
+            max_body_bytes: 512,
+            max_depth: 3,
+            max_complexity: 6,
+            block_introspection_on_public: true,
+        };
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_upstream_only(cfg, proxy).unwrap();
+        assert!(edge.stats().graphql_guard_enabled);
+        let app = edge.router();
+
+        // 1. Valid POST JSON to /graphql/public (including __typename) -> forwarded verbatim!
+        let r_ok_json = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/graphql/public")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(valid_json_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok_json.status(), StatusCode::OK);
+
+        // 2. Valid POST application/graphql to /graphql/public -> forwarded verbatim!
+        let r_ok_raw = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/graphql/public")
+                    .header(header::CONTENT_TYPE, "application/graphql; charset=utf-8")
+                    .body(Body::from(valid_raw_gql))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok_raw.status(), StatusCode::OK);
+
+        // 3. Valid GET ?query=... to /graphql/public -> forwarded!
+        let encoded_ok: String =
+            url::form_urlencoded::byte_serialize(b"{ tutorials { slug } }").collect();
+        let r_ok_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/graphql/public?query={encoded_ok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok_get.status(), StatusCode::OK);
+
+        // 4. Introspection on /graphql/public (POST JSON, aliased __type) -> 400 GraphQL error JSON!
+        let r_intro_pub = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/graphql/public")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"query":"{ x: __type(name: \"T\") { name } }"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_intro_pub.status(), StatusCode::BAD_REQUEST);
+        let j_intro: serde_json::Value =
+            serde_json::from_slice(&r_intro_pub.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(
+            j_intro["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("__type")
+        );
+
+        // 5. Introspection on /graphql/public via GET ?query=... -> 400 GraphQL error JSON!
+        let encoded_intro: String =
+            url::form_urlencoded::byte_serialize(b"{ __schema { types { name } } }").collect();
+        let r_intro_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/graphql/public?query={encoded_intro}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_intro_get.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Introspection on authenticated /graphql -> ALLOWED and forwarded!
+        let r_intro_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/graphql")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(auth_introspection_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_intro_auth.status(), StatusCode::OK);
+
+        // 7. Depth violation on authenticated /graphql (depth 4 > 3) -> 400 GraphQL error JSON!
+        let r_depth_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/graphql")
+                    .header(header::CONTENT_TYPE, "application/graphql")
+                    .body(Body::from("{ a { b { c { d } } } }"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_depth_auth.status(), StatusCode::BAD_REQUEST);
+        let j_depth: serde_json::Value =
+            serde_json::from_slice(&r_depth_auth.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(
+            j_depth["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("maximum depth")
+        );
+
+        // 8. Complexity violation (7 > 6) -> 400 GraphQL error JSON!
+        let r_complex = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/graphql/public")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"query":"{ a b c d e f g }"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_complex.status(), StatusCode::BAD_REQUEST);
+        let j_complex: serde_json::Value =
+            serde_json::from_slice(&r_complex.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(
+            j_complex["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("maximum complexity")
+        );
+
+        // 9. Oversized GraphQL POST body -> 413 GraphQL error JSON!
+        let huge = format!(r#"{{"query":"{{ {} }}"}}"#, "a ".repeat(400));
+        let r_big = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/graphql/public")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(huge))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let j_big: serde_json::Value =
+            serde_json::from_slice(&r_big.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(
+            j_big["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("maximum size")
+        );
+    }
+
+    #[tokio::test]
+    async fn blob_route_mime_map_overrides_db_mimetype_on_miss_and_cache_hit_and_catalog_routes_work()
+     {
+        let upstream = MockServer::start().await;
+        let table = "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT";
+        let store = Arc::new(InMemoryBlobStore::new());
+
+        // Seed SEO feed BLOBs with stale/wrong DB MIMETYPE ("text/html" or "application/octet-stream")
+        // so the test proves mime_map overrides the DB MIMETYPE column on BOTH miss and Moka hit!
+        for (key, body, db_mime) in [
+            ("page-sitemap-xml", b"<urlset/>".as_slice(), "text/html"),
+            (
+                "page-index-xml",
+                b"<rss/>".as_slice(),
+                "application/octet-stream",
+            ),
+            (
+                "page-llms-txt",
+                b"# SAP Developers\n".as_slice(),
+                "text/html",
+            ),
+            (
+                "page-llms-full-txt",
+                b"# Full Docs\n".as_slice(),
+                "text/html",
+            ),
+            (
+                "page-browse",
+                b"<html>browse</html>".as_slice(),
+                "text/html",
+            ),
+        ] {
+            store.insert(
+                table,
+                key,
+                StoredBlob {
+                    bytes: gzip_payload(body),
+                    content_hash: format!("hash-{key}"),
+                    mime_type: db_mime.into(),
+                    is_gzipped: true,
+                    source_label: "rust-edge-db",
+                },
+            );
+        }
+
+        // Seed catalog BLOBs served via key_prefix: group-*, mission-*, channel-*, puzzle-*
+        for (key, body) in [
+            (
+                "group-cap-basics",
+                b"<html>group cap-basics</html>".as_slice(),
+            ),
+            (
+                "mission-btp-intro",
+                b"<html>mission btp-intro</html>".as_slice(),
+            ),
+            ("channel-abap", b"<html>channel abap</html>".as_slice()),
+            ("puzzle-week-1", b"<html>puzzle week-1</html>".as_slice()),
+        ] {
+            store.insert(
+                table,
+                key,
+                StoredBlob {
+                    bytes: gzip_payload(body),
+                    content_hash: format!("hash-{key}"),
+                    mime_type: "text/html".into(),
+                    is_gzipped: true,
+                    source_label: "rust-edge-db",
+                },
+            );
+        }
+
+        let mut pages_route = BlobRouteConfig::new("/content/pages/", table);
+        pages_route
+            .key_map
+            .insert("/sitemap.xml".into(), "page-sitemap-xml".into());
+        pages_route
+            .key_map
+            .insert("/index.xml".into(), "page-index-xml".into());
+        pages_route
+            .key_map
+            .insert("/llms.txt".into(), "page-llms-txt".into());
+        pages_route
+            .key_map
+            .insert("/llms-full.txt".into(), "page-llms-full-txt".into());
+        pages_route
+            .key_map
+            .insert("/browse/".into(), "page-browse".into());
+        pages_route.mime_map.insert(
+            "page-sitemap-xml".into(),
+            "application/xml; charset=utf-8".into(),
+        );
+        pages_route.mime_map.insert(
+            "page-index-xml".into(),
+            "application/rss+xml; charset=utf-8".into(),
+        );
+        pages_route
+            .mime_map
+            .insert("page-llms-txt".into(), "text/plain; charset=utf-8".into());
+        pages_route.mime_map.insert(
+            "page-llms-full-txt".into(),
+            "text/markdown; charset=utf-8".into(),
+        );
+
+        let mut groups_route = BlobRouteConfig::new("/content/groups/", table);
+        groups_route.key_prefix = Some("group-".into());
+        let mut missions_route = BlobRouteConfig::new("/content/missions/", table);
+        missions_route.key_prefix = Some("mission-".into());
+        let mut channels_route = BlobRouteConfig::new("/content/channels/", table);
+        channels_route.key_prefix = Some("channel-".into());
+        let mut puzzles_route = BlobRouteConfig::new("/content/puzzles/", table);
+        puzzles_route.key_prefix = Some("puzzle-".into());
+
+        let cfg = CapEdgeConfig {
+            blob_routes: vec![
+                pages_route,
+                groups_route,
+                missions_route,
+                channels_route,
+                puzzles_route,
+            ],
+            ..CapEdgeConfig::default()
+        };
+
+        let proxy = CapUpstreamProxy::new(&upstream.uri()).unwrap();
+        let edge = CapEdge::with_blob_store(cfg, store, proxy).unwrap();
+        let app = edge.router();
+
+        // 1. SEO feeds: BOTH first request (DB miss->fetch) AND second request (Moka cache hit)
+        //    must serve the authoritative mime_map Content-Type!
+        for (uri, expected_ct, expected_body) in [
+            (
+                "/content/pages/sitemap.xml",
+                "application/xml; charset=utf-8",
+                b"<urlset/>".as_slice(),
+            ),
+            (
+                "/content/pages/index.xml",
+                "application/rss+xml; charset=utf-8",
+                b"<rss/>".as_slice(),
+            ),
+            (
+                "/content/pages/llms.txt",
+                "text/plain; charset=utf-8",
+                b"# SAP Developers\n".as_slice(),
+            ),
+            (
+                "/content/pages/llms-full.txt",
+                "text/markdown; charset=utf-8",
+                b"# Full Docs\n".as_slice(),
+            ),
+            // Unmapped key in mime_map falls back cleanly to DB MIMETYPE:
+            (
+                "/content/pages/browse/",
+                "text/html; charset=utf-8",
+                b"<html>browse</html>".as_slice(),
+            ),
+        ] {
+            // Miss -> DB fetch
+            let r1 = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::OK);
+            assert_eq!(
+                r1.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+                "rust-edge-db"
+            );
+            assert_eq!(r1.headers().get(header::CONTENT_TYPE).unwrap(), expected_ct);
+            assert_eq!(
+                r1.into_body().collect().await.unwrap().to_bytes().as_ref(),
+                expected_body
+            );
+
+            // Cache hit -> Moka
+            let r2 = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::OK);
+            assert_eq!(
+                r2.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+                SOURCE_EDGE_CACHE
+            );
+            assert_eq!(r2.headers().get(header::CONTENT_TYPE).unwrap(), expected_ct);
+            assert_eq!(
+                r2.into_body().collect().await.unwrap().to_bytes().as_ref(),
+                expected_body
+            );
+        }
+
+        // 2. Catalog BLOBs (group-*, mission-*, channel-*, puzzle-*) via key_prefix:
+        for (uri, expected_body) in [
+            (
+                "/content/groups/cap-basics",
+                b"<html>group cap-basics</html>".as_slice(),
+            ),
+            (
+                "/content/missions/btp-intro",
+                b"<html>mission btp-intro</html>".as_slice(),
+            ),
+            (
+                "/content/channels/abap",
+                b"<html>channel abap</html>".as_slice(),
+            ),
+            (
+                "/content/puzzles/week-1",
+                b"<html>puzzle week-1</html>".as_slice(),
+            ),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(
+                r.headers().get(HEADER_CONTENT_SOURCE).unwrap(),
+                "rust-edge-db"
+            );
+            assert_eq!(
+                r.into_body().collect().await.unwrap().to_bytes().as_ref(),
+                expected_body
+            );
         }
     }
 }

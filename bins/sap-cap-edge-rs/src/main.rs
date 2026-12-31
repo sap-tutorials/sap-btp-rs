@@ -373,6 +373,8 @@ async fn main() -> ExitCode {
         blob_routes = stats.blob_routes,
         rate_limit_rules = stats.rate_limit_rules,
         distributed_rate_limit_enabled = stats.distributed_rate_limit_enabled,
+        json_waf_enabled = stats.json_waf_enabled,
+        graphql_guard_enabled = stats.graphql_guard_enabled,
         coherence_poller_enabled = coherence_poller.is_some(),
         max_concurrent_db_reads = stats.max_concurrent_db_reads,
         "CAP data-plane edge listening"

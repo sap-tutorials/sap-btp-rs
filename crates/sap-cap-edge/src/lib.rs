@@ -30,6 +30,8 @@ pub mod coherence;
 pub mod config;
 pub mod edge;
 pub mod error;
+pub mod graphql_guard;
+pub mod json_waf;
 pub mod media_access;
 pub mod proxy;
 pub mod rate_limit;
@@ -55,6 +57,16 @@ pub use edge::{
     accepts_media_type, if_none_match_matches,
 };
 pub use error::{CapEdgeError, Result};
+pub use graphql_guard::{
+    DEFAULT_GRAPHQL_MAX_BODY_BYTES, DEFAULT_GRAPHQL_MAX_COMPLEXITY, DEFAULT_GRAPHQL_MAX_DEPTH,
+    GraphqlAnalysis, GraphqlEndpointKind, GraphqlGuardConfig, GraphqlGuardViolation,
+    validate_graphql_query,
+};
+pub use json_waf::{
+    DEFAULT_JSON_WAF_MAX_ARRAY_LEN, DEFAULT_JSON_WAF_MAX_BODY_BYTES, DEFAULT_JSON_WAF_MAX_DEPTH,
+    DEFAULT_JSON_WAF_MAX_KEYS, JsonWafConfig, JsonWafViolation, is_json_content_type,
+    validate_json_bytes,
+};
 pub use media_access::{
     DEFAULT_MEDIA_ACCESS_CACHE_MAX_ENTRIES, DEFAULT_MEDIA_ACCESS_CACHE_TTL_SECS,
     DEFAULT_MEDIA_ACCESS_PATH, HanaMediaAccessStore, ImageMetaRow, InMemoryMediaAccessStore,

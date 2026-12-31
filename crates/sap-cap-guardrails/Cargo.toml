@@ -16,8 +16,19 @@ workspace = true
 [dependencies]
 flate2.workspace = true
 regex.workspace = true
+reqwest.workspace = true
+rust_xlsxwriter.workspace = true
+sap-btp-env.workspace = true
+scraper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 spargebra.workspace = true
 sqlparser = { workspace = true, features = ["visitor"] }
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true

@@ -282,3 +282,184 @@ export function findExploreBfsPath(
   maxDepth?: number,
   skipTransitTypes?: string[]
 ): ExploreBfsPath | null;
+
+// =============================================================================
+// Secret Redactor (Item #4)
+// =============================================================================
+
+export interface SecretRedactionOptions {
+  /** Preserve leading horizontal indentation per line (defaults to `true`). */
+  preserveIndentation?: boolean;
+  /** Enable Shannon-entropy redaction of unstructured high-entropy tokens (defaults to `false`). */
+  redactHighEntropy?: boolean;
+  /** Enable Luhn-validated payment-card redaction (defaults to `false`). */
+  redactPaymentCards?: boolean;
+}
+
+export interface SecretRedactionRecord {
+  /** Stable rule identifier (e.g. `"jwt_token"`, `"pem_or_ssh_key"`, `"internal_sap_host"`). */
+  id: string;
+  /** Human-readable rule label. */
+  label: string;
+  /** Number of matches redacted by this rule. */
+  count: number;
+}
+
+export interface SecretRedactionResult {
+  /** Normalized and redacted text. */
+  text: string;
+  /** Per-rule redaction counts (empty when nothing was redacted). */
+  redactions: SecretRedactionRecord[];
+}
+
+/**
+ * Normalize control/invisible Unicode chars and redact secrets, credentials, and internal
+ * SAP corporate hosts using a single-pass linear-time `RegexSet` pre-filter.
+ */
+export function redactSecrets(
+  text: string,
+  options?: SecretRedactionOptions
+): SecretRedactionResult;
+
+// =============================================================================
+// DNS-Pinning SSRF-Hardened Fetch (Item #5)
+// =============================================================================
+
+export interface SafeFetchOptions {
+  /** Allowed URL protocols (defaults to `["https:"]`). */
+  allowedProtocols?: string[];
+  /** Optional case-insensitive hostname allowlist. */
+  allowedHosts?: string[];
+  /** Maximum number of `3xx` redirects to follow (defaults to `3`). */
+  maxRedirects?: number;
+  /** Per-hop request timeout in milliseconds (defaults to `10000`). */
+  timeoutMs?: number;
+  /** Maximum response body size in bytes (defaults to `10485760` = 10 MiB). */
+  maxBodyBytes?: number;
+  /** HTTP method (defaults to `"GET"`). */
+  method?: string;
+  /** Optional request headers. */
+  headers?: Record<string, string>;
+  /** Optional request body buffer. */
+  body?: Buffer;
+}
+
+export interface SafeFetchResponse {
+  /** HTTP status code. */
+  status: number;
+  /** Final URL after any validated redirects. */
+  finalUrl: string;
+  /** Lowercased response headers. */
+  headers: Record<string, string>;
+  /** Response body bytes. */
+  body: Buffer;
+}
+
+/**
+ * Return `true` when `host` is a literal private, loopback, link-local, CGNAT, ULA,
+ * multicast, unspecified, documentation, reserved, or IPv4-mapped private IPv6 address.
+ */
+export function isPrivateIpAddress(host: string): boolean;
+
+/**
+ * Execute an SSRF-hardened, DNS-pinning outbound HTTP request with per-hop redirect validation
+ * and bounded streaming body size.
+ */
+export function safeFetchUrl(
+  url: string,
+  options?: SafeFetchOptions
+): Promise<SafeFetchResponse>;
+
+// =============================================================================
+// Pure-Rust Tutorial Step Slicer (Item #7)
+// =============================================================================
+
+export interface StepCodeBlock {
+  language?: string;
+  code: string;
+}
+
+export interface StepImage {
+  src: string;
+  alt?: string;
+}
+
+export interface StepOptionVariant {
+  label: string;
+  html: string;
+  plainText: string;
+}
+
+export interface StepOptionGroup {
+  group: string;
+  variants: StepOptionVariant[];
+}
+
+export interface StepTroubleshootEntry {
+  title?: string;
+  text: string;
+}
+
+export interface SlicedTutorialStep {
+  stepNumber: number;
+  title: string;
+  html: string;
+  plainText: string;
+  codeBlocks: StepCodeBlock[];
+  images: StepImage[];
+  optionGroups: StepOptionGroup[];
+  troubleshootEntries: StepTroubleshootEntry[];
+}
+
+export interface SlicedTutorialResult {
+  totalSteps: number;
+  steps: SlicedTutorialStep[];
+}
+
+/**
+ * Bounded-gunzip (25 MiB cap) and parse Hugo-rendered tutorial HTML via `scraper`/`html5ever`
+ * into structured step HTML, plain text, code blocks, images, option groups, and troubleshoot entries.
+ */
+export function sliceTutorialSteps(gzBuffer: Buffer): SlicedTutorialResult;
+
+// =============================================================================
+// Graph Cycle Detector & Off-Heap CSV-ZIP / XLSX Exporters (Item #11)
+// =============================================================================
+
+export interface CycleEdge {
+  id: string;
+  source: string;
+  target: string;
+  predicate?: string;
+  confidence: number;
+}
+
+export interface GraphCyclesResult {
+  cycles: CycleEdge[][];
+  weakestEdges: string[];
+}
+
+export interface CsvZipEntry {
+  fileName: string;
+  headers: string[];
+  rows: string[][];
+}
+
+/**
+ * Iterative dense-`u32` directed graph cycle detector with deterministic weakest-edge selection.
+ */
+export function findGraphCycles(edges: CycleEdge[]): GraphCyclesResult;
+
+/**
+ * Build an off-heap Deflate-compressed ZIP archive containing RFC-4180 CSV files.
+ */
+export function buildCsvZip(files: CsvZipEntry[]): Buffer;
+
+/**
+ * Build an off-heap Excel `.xlsx` analytics workbook with a bold header row.
+ */
+export function buildAnalyticsXlsx(
+  sheetName: string,
+  headers: string[],
+  rows: string[][]
+): Buffer;

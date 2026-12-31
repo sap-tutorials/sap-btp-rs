@@ -3082,6 +3082,7 @@ name = "sap-xs-router"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "hmac",
  "http",
  "http-body-util",
  "hyper",
@@ -3092,6 +3093,7 @@ dependencies = [
  "sap-btp-oauth",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

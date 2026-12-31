@@ -16,8 +16,10 @@ pub mod dynamic_redirects;
 pub mod error;
 pub mod headers;
 pub mod matcher;
+pub mod passthrough;
 pub mod proxy;
 pub mod redirects;
+pub mod stateless;
 pub mod static_files;
 pub mod supervisor;
 
@@ -38,8 +40,11 @@ use tracing::{debug, warn};
 use url::Url;
 
 pub use config::{
-    AuthenticationMethod, ErrorPage, LoginConfig, LogoutConfig, ResponseHeader, WebsocketsConfig,
-    XsAppConfig, XsRoute, XsScope,
+    AuthenticationMethod, DEFAULT_PASSTHROUGH_MAX_BODY_BYTES, DEFAULT_PASSTHROUGH_TIMEOUT_SECS,
+    DEFAULT_STATELESS_REDIRECT_STATUS, ErrorPage, LoginConfig, LogoutConfig,
+    PassthroughProxyConfig, ResponseHeader, SearchRedirectConfig, SecurityTxtConfig,
+    SitemapIndexRedirectConfig, StatelessRoutesConfig, WebsocketsConfig, XsAppConfig, XsRoute,
+    XsScope,
 };
 pub use dynamic_redirects::{
     DEFAULT_HITS_FLUSH_INTERVAL, DEFAULT_REDIRECT_HTTP_TIMEOUT, DEFAULT_REDIRECT_REFRESH_INTERVAL,
@@ -48,6 +53,11 @@ pub use dynamic_redirects::{
 pub use error::{Result, XsRouterError};
 pub use headers::{HeaderPolicy, HeaderRuleAction, RouteHeaderRule, splice_csp_directive};
 pub use matcher::{MatchedRoute, RouteAction, RouteMatcher, expand_target, validate_pathname};
+pub use passthrough::{
+    CompiledPassthroughProxy, HEADER_ABAP_AUTH_SIG, HEADER_ABAP_AUTH_TS, PassthroughAction,
+    PassthroughProxyRouter, build_virtualhost_payload, build_virtualhost_response,
+    is_valid_virtualhost_header, payload_too_large_response, sha256_hex, sign_abap_service_request,
+};
 pub use proxy::{
     DEFAULT_PLATFORM_COOKIE_NAME, DEFAULT_PROXY_TIMEOUT, DEFAULT_SESSION_COOKIE_NAME, NodeBackend,
     ProxyTarget, ReverseProxy, build_target_url, filter_hop_by_hop_headers,
@@ -57,6 +67,7 @@ pub use redirects::{
     HitCounter, RedirectEngine, RedirectHit, RedirectRule, StaticDirIndex, is_safe_redirect_target,
     normalize_legacy_catalog_url,
 };
+pub use stateless::{DEFAULT_SECURITY_TXT_CACHE_CONTROL, StatelessRoutes};
 pub use static_files::{StaticFileServer, if_none_match_matches, mime_type_for_path};
 pub use supervisor::{NodeSupervisor, SupervisorConfig, pick_free_loopback_port};
 
@@ -70,6 +81,8 @@ struct XsRouterState {
     config: XsAppConfig,
     matcher: RouteMatcher,
     destinations: HashMap<String, Url>,
+    passthrough_proxies: PassthroughProxyRouter,
+    stateless_routes: StatelessRoutes,
     redirects: Option<Arc<RedirectEngine>>,
     dynamic_redirects: Option<Arc<DynamicRedirects>>,
     headers: HeaderPolicy,
@@ -85,6 +98,8 @@ pub struct XsRouter {
     matcher: RouteMatcher,
     base_dir: PathBuf,
     destinations: HashMap<String, Url>,
+    passthrough_proxies: PassthroughProxyRouter,
+    stateless_routes: StatelessRoutes,
     redirects: Option<Arc<RedirectEngine>>,
     dynamic_redirects: Option<Arc<DynamicRedirects>>,
     headers: HeaderPolicy,
@@ -106,6 +121,8 @@ impl XsRouter {
             matcher,
             base_dir: base_dir.into(),
             destinations: HashMap::new(),
+            passthrough_proxies: PassthroughProxyRouter::default(),
+            stateless_routes: StatelessRoutes::default(),
             redirects: None,
             dynamic_redirects: None,
             headers,
@@ -203,6 +220,39 @@ impl XsRouter {
         self
     }
 
+    /// Register declarative transparent passthrough reverse-proxy routes (`[[passthrough_proxies]]`,
+    /// e.g. SAP ADT endpoints preserving multi-value `Set-Cookie` headers and manual `302` redirects).
+    pub fn with_passthrough_proxies(mut self, configs: &[PassthroughProxyConfig]) -> Result<Self> {
+        self.passthrough_proxies = PassthroughProxyRouter::from_configs(configs)?;
+        Ok(self)
+    }
+
+    /// Register pre-compiled [`CompiledPassthroughProxy`] routes directly (useful for injecting
+    /// HMAC secrets in tests without mutating process environment variables).
+    #[must_use]
+    pub fn with_compiled_passthrough_proxies(
+        mut self,
+        proxies: Vec<CompiledPassthroughProxy>,
+    ) -> Self {
+        self.passthrough_proxies = PassthroughProxyRouter::from_compiled(proxies);
+        self
+    }
+
+    /// Register declarative stateless public routes (`[stateless_routes]`: `search_redirect`,
+    /// `sitemap_index_redirect`, and `security_txt`). Any `security_txt.file` is resolved relative
+    /// to this router's `base_dir` and loaded once into memory.
+    pub fn with_stateless_routes(mut self, config: &StatelessRoutesConfig) -> Result<Self> {
+        self.stateless_routes = StatelessRoutes::compile(config, &self.base_dir)?;
+        Ok(self)
+    }
+
+    /// Register pre-compiled [`StatelessRoutes`] directly.
+    #[must_use]
+    pub fn with_compiled_stateless_routes(mut self, routes: StatelessRoutes) -> Self {
+        self.stateless_routes = routes;
+        self
+    }
+
     /// Override the upstream HTTP reverse-proxy timeout (defaults to [`DEFAULT_PROXY_TIMEOUT`]).
     #[must_use]
     pub fn with_proxy_timeout(mut self, timeout: Duration) -> Self {
@@ -266,6 +316,8 @@ impl XsRouter {
             config: self.config,
             matcher: self.matcher,
             destinations: self.destinations,
+            passthrough_proxies: self.passthrough_proxies,
+            stateless_routes: self.stateless_routes,
             redirects: self.redirects,
             dynamic_redirects: self.dynamic_redirects,
             headers: self.headers,
@@ -320,6 +372,97 @@ async fn handle_xs_request(
         return resp;
     }
 
+    let ws_enabled = state.config.websockets.enabled;
+
+    // 1a. Declarative transparent passthrough reverse-proxy routes (e.g. SAP ADT),
+    // never overriding reserved auth/OAuth/OIDC shim paths.
+    if !state.matcher.is_reserved_auth_path(&path_and_query)
+        && let Some((rule, pt_action)) = state
+            .passthrough_proxies
+            .match_request(&method, &path_and_query)
+    {
+        debug!(
+            method = %method,
+            path = %path_and_query,
+            destination = %rule.destination(),
+            ?pt_action,
+            "passthrough proxy route matched"
+        );
+        let mut resp = match pt_action {
+            PassthroughAction::ExcludeToNode => {
+                if let Some(backend) = &state.node_backend {
+                    delegate_or_error(&state, backend, req, peer_ip, ws_enabled).await
+                } else {
+                    state
+                        .static_files
+                        .serve_error_page(StatusCode::SERVICE_UNAVAILABLE)
+                        .await
+                }
+            }
+            PassthroughAction::VirtualHost => {
+                if let Some(dest_url) = state.destinations.get(rule.destination()) {
+                    build_virtualhost_response(&method, req.headers(), dest_url)
+                } else if let Some(backend) = &state.node_backend {
+                    delegate_or_error(&state, backend, req, peer_ip, ws_enabled).await
+                } else {
+                    warn!(
+                        destination = %rule.destination(),
+                        "passthrough proxy destination not configured and no Node fallback available"
+                    );
+                    state
+                        .static_files
+                        .serve_error_page(StatusCode::BAD_GATEWAY)
+                        .await
+                }
+            }
+            PassthroughAction::Proxy => {
+                if let Some(dest_url) = state.destinations.get(rule.destination()) {
+                    match state
+                        .proxy
+                        .proxy_passthrough(dest_url, rule, req, peer_ip)
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => {
+                            warn!(
+                                destination = %rule.destination(),
+                                path = %path_and_query,
+                                error = %err,
+                                "passthrough reverse proxy failed"
+                            );
+                            state
+                                .static_files
+                                .serve_error_page(StatusCode::BAD_GATEWAY)
+                                .await
+                        }
+                    }
+                } else if let Some(backend) = &state.node_backend {
+                    delegate_or_error(&state, backend, req, peer_ip, ws_enabled).await
+                } else {
+                    warn!(
+                        destination = %rule.destination(),
+                        "passthrough proxy destination not configured and no Node fallback available"
+                    );
+                    state
+                        .static_files
+                        .serve_error_page(StatusCode::BAD_GATEWAY)
+                        .await
+                }
+            }
+        };
+        state.headers.apply(&path_and_query, resp.headers_mut());
+        return resp;
+    }
+
+    // 1b. Declarative stateless public routes (`security_txt`, `sitemap_index_redirect`,
+    // `search_redirect`), never overriding reserved auth/OAuth/OIDC shim paths.
+    if !state.matcher.is_reserved_auth_path(&path_and_query)
+        && let Some(mut resp) = state.stateless_routes.handle(&method, &path_and_query)
+    {
+        state.headers.apply(&path_and_query, resp.headers_mut());
+        return resp;
+    }
+
     // 2. ReDoS-safe redirect engine (GET & HEAD only, matching approuter server.js).
     // Skip redirect evaluation for explicitly delegated custom-middleware prefixes so
     // Node `insertMiddleware.first` handlers always observe those paths first.
@@ -352,7 +495,6 @@ async fn handle_xs_request(
     }
 
     // 3. Classify route via linear-time RegexSet matcher
-    let ws_enabled = state.config.websockets.enabled;
     let action = state.matcher.classify(&method, &path_and_query);
     debug!(method = %method, path = %path_and_query, ?action, "xs-app route classified");
 
@@ -1147,6 +1289,759 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "JSESSIONID=oauth-state-cookie"
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_proxy_preserves_adt_cookies_redirects_strips_headers_signs_hmac_and_excludes_reentrance()
+     {
+        use http::header::SET_COOKIE;
+        use sap_btp_env::SecretString;
+        use wiremock::matchers::{header, header_exists};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let static_dir = tmp.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(static_dir.join("502.html"), "<h1>Custom 502</h1>").unwrap();
+
+        let adt_upstream = MockServer::start().await;
+        // 1. Stateful ADT session handshake returning multi-value Set-Cookie + x-csrf-token
+        Mock::given(method("GET"))
+            .and(path("/sap/bc/adt/core/http/sessions"))
+            .and(query_param("_", "1"))
+            .and(header("mysapsso2", "PLG_RT_1"))
+            .and(header_exists("x-abap-auth-ts"))
+            .and(header_exists("x-abap-auth-sig"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "content-type",
+                        "application/vnd.sap.adt.core.http.session.v3+xml; charset=utf-8",
+                    )
+                    .insert_header("x-csrf-token", "ADT_CSRF_123")
+                    .append_header(
+                        "set-cookie",
+                        "SAP_SESSIONID_PLG_100=PLG_ABC; Path=/; HttpOnly; SameSite=Lax",
+                    )
+                    .append_header("set-cookie", "sap-usercontext=sap-client=100; Path=/")
+                    .set_body_string("<http:session/>"),
+            )
+            .expect(1)
+            .mount(&adt_upstream)
+            .await;
+
+        // 2. Manual 302 redirect (must NOT be auto-followed) with Set-Cookie + Location
+        Mock::given(method("GET"))
+            .and(path("/sap/bc/adt/redirect-test"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "http://127.0.0.1:54321/cb?ticket=T1")
+                    .append_header("set-cookie", "SAP_SESSIONID_PLG_100=PLG_302; Path=/")
+                    .set_body_string("redirecting"),
+            )
+            .expect(1)
+            .mount(&adt_upstream)
+            .await;
+
+        // 3. PUT source body with Cookie, x-csrf-token, and HMAC signature over exact wire bytes
+        Mock::given(method("PUT"))
+            .and(path("/sap/bc/adt/oo/classes/zcl_demo/source/main"))
+            .and(query_param("lockHandle", "L1"))
+            .and(header("cookie", "SAP_SESSIONID_PLG_100=PLG_ABC"))
+            .and(header("x-csrf-token", "ADT_CSRF_123"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"2\"")
+                    .set_body_string("saved"),
+            )
+            .expect(1)
+            .mount(&adt_upstream)
+            .await;
+
+        let node_fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sap/bc/adt/core/http/reentranceticket"))
+            .and(query_param("sap-client", "100"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "http://127.0.0.1:9999/cb?ticket=NODE_SIGNED"),
+            )
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+
+        let hmac_secret = SecretString::new("super-secret-abap-hmac");
+        let pt_cfg = PassthroughProxyConfig {
+            path_prefixes: vec!["/sap/bc/adt".into(), "/sap/public/bc/icf/logoff".into()],
+            exclude_paths: vec!["/sap/bc/adt/core/http/reentranceticket".into()],
+            destination: "srv-mcp-abap-api".into(),
+            preserve_set_cookie: true,
+            strip_header_prefixes: vec!["x-abap-user-".into(), "x-abap-auth-".into()],
+            max_body_bytes: 64,
+            timeout_secs: 5,
+            hmac_secret_env: None,
+            virtualhost_path: Some("/sap/public/bc/icf/virtualhost".into()),
+        };
+        let compiled_pt = CompiledPassthroughProxy::from_config(&pt_cfg)
+            .unwrap()
+            .with_hmac_secret(hmac_secret.clone());
+
+        let config = XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap();
+        let app = XsRouter::new(config, tmp.path())
+            .unwrap()
+            .with_destination_url("srv-mcp-abap-api", adt_upstream.uri())
+            .unwrap()
+            .with_compiled_passthrough_proxies(vec![compiled_pt])
+            .with_node_backend(NodeBackend::Tcp(*node_fallback.address()))
+            .into_axum_router()
+            .unwrap();
+
+        // A. Session handshake: multi-value Set-Cookie preserved verbatim & spoofed headers stripped
+        let r_sess = app
+            .clone()
+            .oneshot(
+                Request::get("/sap/bc/adt/core/http/sessions?_=1")
+                    .header("host", "developers.sap.com")
+                    .header("mysapsso2", "PLG_RT_1")
+                    .header("connection", "keep-alive, x-hop-custom")
+                    .header("x-hop-custom", "must-strip")
+                    .header("x-abap-user-id", "spoofed-user")
+                    .header("x-abap-user-sig", "deadbeef")
+                    .header("x-abap-auth-ts", "111")
+                    .header("x-abap-auth-sig", "forged-sig")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sess.status(), StatusCode::OK);
+        assert_eq!(
+            r_sess.headers().get("x-csrf-token").unwrap(),
+            "ADT_CSRF_123"
+        );
+        let set_cookies: Vec<&str> = r_sess
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            set_cookies,
+            vec![
+                "SAP_SESSIONID_PLG_100=PLG_ABC; Path=/; HttpOnly; SameSite=Lax",
+                "sap-usercontext=sap-client=100; Path=/",
+            ]
+        );
+        assert_eq!(
+            &r_sess.into_body().collect().await.unwrap().to_bytes()[..],
+            b"<http:session/>"
+        );
+
+        // B. Manual 302 redirect preserved verbatim without following
+        let r_302 = app
+            .clone()
+            .oneshot(
+                Request::get("/sap/bc/adt/redirect-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_302.status(), StatusCode::FOUND);
+        assert_eq!(
+            r_302.headers().get(LOCATION).unwrap(),
+            "http://127.0.0.1:54321/cb?ticket=T1"
+        );
+        assert_eq!(
+            r_302.headers().get(SET_COOKIE).unwrap(),
+            "SAP_SESSIONID_PLG_100=PLG_302; Path=/"
+        );
+
+        // C. PUT within max_body_bytes succeeds and carries valid HMAC signature over exact wire bytes
+        let put_body = b"CLASS zcl_demo DEFINITION.";
+        let r_put = app
+            .clone()
+            .oneshot(
+                Request::put("/sap/bc/adt/oo/classes/zcl_demo/source/main?lockHandle=L1")
+                    .header("cookie", "SAP_SESSIONID_PLG_100=PLG_ABC")
+                    .header("x-csrf-token", "ADT_CSRF_123")
+                    .body(Body::from(&put_body[..]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_put.status(), StatusCode::OK);
+        assert_eq!(r_put.headers().get("etag").unwrap(), "\"2\"");
+
+        // Verify upstream received stripped spoof headers + valid HMAC signature
+        let adt_reqs = adt_upstream.received_requests().await.unwrap();
+        assert_eq!(adt_reqs.len(), 3);
+        let sess_req = &adt_reqs[0];
+        assert!(sess_req.headers.get("x-abap-user-id").is_none());
+        assert!(sess_req.headers.get("x-abap-user-sig").is_none());
+        assert!(sess_req.headers.get("x-hop-custom").is_none());
+        let sess_ts: u64 = sess_req
+            .headers
+            .get("x-abap-auth-ts")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (_, expected_sess_sig) = sign_abap_service_request(
+            &hmac_secret,
+            "GET",
+            "/sap/bc/adt/core/http/sessions",
+            b"",
+            sess_ts,
+        );
+        assert_eq!(
+            sess_req
+                .headers
+                .get("x-abap-auth-sig")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_sess_sig
+        );
+
+        let put_req = &adt_reqs[2];
+        assert_eq!(put_req.body, put_body);
+        let put_ts: u64 = put_req
+            .headers
+            .get("x-abap-auth-ts")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (_, expected_put_sig) = sign_abap_service_request(
+            &hmac_secret,
+            "PUT",
+            "/sap/bc/adt/oo/classes/zcl_demo/source/main",
+            put_body,
+            put_ts,
+        );
+        assert_eq!(
+            put_req
+                .headers
+                .get("x-abap-auth-sig")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_put_sig
+        );
+
+        // D. Request exceeding max_body_bytes returns 413 without touching upstream (both Content-Length and streamed)
+        let r_big_stream = app
+            .clone()
+            .oneshot(
+                Request::put("/sap/bc/adt/oo/classes/zcl_demo/source/main")
+                    .body(Body::from("x".repeat(100)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_big_stream.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let r_big_cl = app
+            .clone()
+            .oneshot(
+                Request::put("/sap/bc/adt/oo/classes/zcl_demo/source/main")
+                    .header("content-length", "999999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_big_cl.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(adt_upstream.received_requests().await.unwrap().len(), 3);
+
+        // E. Excluded path (/sap/bc/adt/core/http/reentranceticket) fails closed to Node delegate!
+        let r_reentrance = app
+            .clone()
+            .oneshot(
+                Request::get("/sap/bc/adt/core/http/reentranceticket?sap-client=100")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_reentrance.status(), StatusCode::FOUND);
+        assert_eq!(
+            r_reentrance.headers().get(LOCATION).unwrap(),
+            "http://127.0.0.1:9999/cb?ticket=NODE_SIGNED"
+        );
+        assert_eq!(adt_upstream.received_requests().await.unwrap().len(), 3);
+        assert_eq!(node_fallback.received_requests().await.unwrap().len(), 1);
+
+        // F. virtualhost returns {} for local http:// mock upstream (matches abap-adt-proxy.js!)
+        let r_vh_http = app
+            .clone()
+            .oneshot(
+                Request::get("/sap/public/bc/icf/virtualhost")
+                    .header("host", "developers.sap.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_vh_http.status(), StatusCode::OK);
+        assert_eq!(
+            r_vh_http.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(r_vh_http.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(
+            &r_vh_http.into_body().collect().await.unwrap().to_bytes()[..],
+            b"{}"
+        );
+
+        // G. virtualhost with https:// destination returns exact split UI/API JSON directly in Rust
+        let https_app = XsRouter::new(
+            XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap(),
+            tmp.path(),
+        )
+        .unwrap()
+        .with_destination_url(
+            "srv-mcp-abap-api",
+            "https://tutorial-system-prod-abap-cloud-mcp.cfapps.eu10-005.hana.ondemand.com/",
+        )
+        .unwrap()
+        .with_passthrough_proxies(std::slice::from_ref(&pt_cfg))
+        .unwrap()
+        .into_axum_router()
+        .unwrap();
+
+        let r_vh = https_app
+            .oneshot(
+                Request::get("/sap/public/bc/icf/virtualhost?_=1")
+                    .header("x-forwarded-host", "developers.sap.com, edge.internal")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_vh.status(), StatusCode::OK);
+        let vh_json: serde_json::Value =
+            serde_json::from_slice(&r_vh.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            vh_json,
+            serde_json::json!({
+                "relatedUrls": {
+                    "ui": "https://developers.sap.com",
+                    "api": "https://tutorial-system-prod-abap-cloud-mcp.cfapps.eu10-005.hana.ondemand.com",
+                }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_proxy_fails_closed_when_destination_missing_or_preserve_cookie_disabled() {
+        use http::header::SET_COOKIE;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let static_dir = tmp.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(static_dir.join("502.html"), "<h1>Custom 502</h1>").unwrap();
+
+        let pt_cfg = PassthroughProxyConfig {
+            path_prefixes: vec!["/sap/bc/adt".into()],
+            exclude_paths: vec![],
+            destination: "srv-mcp-abap-api".into(),
+            preserve_set_cookie: false,
+            strip_header_prefixes: vec![],
+            max_body_bytes: DEFAULT_PASSTHROUGH_MAX_BODY_BYTES,
+            timeout_secs: 5,
+            hmac_secret_env: None,
+            virtualhost_path: Some("/sap/public/bc/icf/virtualhost".into()),
+        };
+
+        // 1. Missing destination with NO Node fallback -> fails closed with 502 Bad Gateway
+        let app_no_dest = XsRouter::new(
+            XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap(),
+            tmp.path(),
+        )
+        .unwrap()
+        .with_passthrough_proxies(std::slice::from_ref(&pt_cfg))
+        .unwrap()
+        .into_axum_router()
+        .unwrap();
+
+        let r_missing = app_no_dest
+            .clone()
+            .oneshot(
+                Request::get("/sap/bc/adt/discovery")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::BAD_GATEWAY);
+
+        let r_missing_vh = app_no_dest
+            .oneshot(
+                Request::get("/sap/public/bc/icf/virtualhost")
+                    .header("host", "developers.sap.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing_vh.status(), StatusCode::BAD_GATEWAY);
+
+        // 2. preserve_set_cookie = false strips backend session cookies while keeping persistent ones
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sap/bc/adt/discovery"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header("set-cookie", "SAP_SESSIONID_PLG_100=ephemeral; Path=/")
+                    .append_header("set-cookie", "ui_theme=dark; Path=/; Max-Age=3600")
+                    .set_body_string("<discovery/>"),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+
+        let app_strip_cookie = XsRouter::new(
+            XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap(),
+            tmp.path(),
+        )
+        .unwrap()
+        .with_destination_url("srv-mcp-abap-api", upstream.uri())
+        .unwrap()
+        .with_passthrough_proxies(&[pt_cfg])
+        .unwrap()
+        .into_axum_router()
+        .unwrap();
+
+        let r_ok = app_strip_cookie
+            .oneshot(
+                Request::get("/sap/bc/adt/discovery")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let cookies: Vec<&str> = r_ok
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, vec!["ui_theme=dark; Path=/; Max-Age=3600"]);
+    }
+
+    #[tokio::test]
+    async fn stateless_routes_handle_search_sitemap_and_security_txt_while_delegating_unhandled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let static_dir = tmp.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(static_dir.join("sitemap.xml"), "<urlset/>").unwrap();
+
+        let node_fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/mcp.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"mcp":true}"#))
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/tutorials"))
+            .and(query_param("q", "cap"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"items":[]}"#))
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+
+        let sec_body = "Contact: https://www.sap.com/report-a-vulnerability\nExpires: 2028-01-31T18:29:00.000Z\n";
+        let stateless_cfg = StatelessRoutesConfig {
+            search_redirect: Some(SearchRedirectConfig {
+                enabled: true,
+                path: "/search".into(),
+                target: "/tutorial-navigator/".into(),
+                status_code: 301,
+            }),
+            sitemap_index_redirect: Some(SitemapIndexRedirectConfig {
+                enabled: true,
+                prefix: "/sitemap_".into(),
+                target: "/sitemap.xml".into(),
+                status_code: 301,
+            }),
+            security_txt: Some(SecurityTxtConfig {
+                enabled: true,
+                path: "/.well-known/security.txt".into(),
+                body: Some(sec_body.into()),
+                file: None,
+                cache_control: None,
+            }),
+        };
+
+        let app = XsRouter::new(
+            XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap(),
+            tmp.path(),
+        )
+        .unwrap()
+        .with_stateless_routes(&stateless_cfg)
+        .unwrap()
+        .with_delegate_prefixes(vec!["/.well-known/mcp*".into(), "/search".into()])
+        .with_node_backend(NodeBackend::Tcp(*node_fallback.address()))
+        .into_axum_router()
+        .unwrap();
+
+        // 1. Exact /search?q=cap -> 301 /tutorial-navigator/?q=cap directly in Rust
+        let r_search = app
+            .clone()
+            .oneshot(Request::get("/search?q=cap").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_search.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            r_search.headers().get(LOCATION).unwrap(),
+            "/tutorial-navigator/?q=cap"
+        );
+
+        // 2. Deeper /search/tutorials?q=cap is NOT hijacked -> delegates to Node
+        let r_search_api = app
+            .clone()
+            .oneshot(
+                Request::get("/search/tutorials?q=cap")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_search_api.status(), StatusCode::OK);
+        assert_eq!(
+            &r_search_api.into_body().collect().await.unwrap().to_bytes()[..],
+            br#"{"items":[]}"#
+        );
+
+        // 3. Legacy /sitemap_index.xml and /sitemap_2.xml -> 301 /sitemap.xml (dropping query)
+        let r_sm = app
+            .clone()
+            .oneshot(
+                Request::get("/sitemap_2.xml?bot=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sm.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(r_sm.headers().get(LOCATION).unwrap(), "/sitemap.xml");
+
+        // 4. Canonical /sitemap.xml still served normally (not redirected)
+        let r_sm_live = app
+            .clone()
+            .oneshot(Request::get("/sitemap.xml").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_sm_live.status(), StatusCode::OK);
+        assert_eq!(
+            &r_sm_live.into_body().collect().await.unwrap().to_bytes()[..],
+            b"<urlset/>"
+        );
+
+        // 5. /.well-known/security.txt served directly with text/plain; charset=utf-8
+        let r_sec = app
+            .clone()
+            .oneshot(
+                Request::get("/.well-known/security.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sec.status(), StatusCode::OK);
+        assert_eq!(
+            r_sec.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            r_sec.headers().get(CACHE_CONTROL).unwrap(),
+            "public, max-age=3600"
+        );
+        assert_eq!(
+            &r_sec.into_body().collect().await.unwrap().to_bytes()[..],
+            sec_body.as_bytes()
+        );
+
+        // 6. /.well-known/mcp.json continues delegating transparently to Node
+        let r_mcp = app
+            .oneshot(
+                Request::get("/.well-known/mcp.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mcp.status(), StatusCode::OK);
+        assert_eq!(
+            &r_mcp.into_body().collect().await.unwrap().to_bytes()[..],
+            br#"{"mcp":true}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_stateless_routes_and_missing_passthrough_dest_delegate_to_node_and_timeout_returns_502()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let static_dir = tmp.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(static_dir.join("502.html"), "<h1>Custom 502</h1>").unwrap();
+
+        let slow_upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sap/bc/adt/slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(3))
+                    .set_body_string("too-late"),
+            )
+            .mount(&slow_upstream)
+            .await;
+
+        let node_fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("node-search"))
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/security.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("node-sec"))
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sap/bc/missing-dest/ping"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("node-missing-dest"))
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/login"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "https://uaa/login"))
+            .expect(1)
+            .mount(&node_fallback)
+            .await;
+
+        let pt_configs = vec![
+            PassthroughProxyConfig {
+                path_prefixes: vec!["/sap/bc/adt".into()],
+                exclude_paths: vec![],
+                destination: "srv-slow-abap".into(),
+                preserve_set_cookie: true,
+                strip_header_prefixes: vec![],
+                max_body_bytes: DEFAULT_PASSTHROUGH_MAX_BODY_BYTES,
+                timeout_secs: 1,
+                hmac_secret_env: None,
+                virtualhost_path: None,
+            },
+            PassthroughProxyConfig {
+                path_prefixes: vec!["/sap/bc/missing-dest".into(), "/login".into()],
+                exclude_paths: vec![],
+                destination: "unregistered-dest".into(),
+                preserve_set_cookie: true,
+                strip_header_prefixes: vec![],
+                max_body_bytes: DEFAULT_PASSTHROUGH_MAX_BODY_BYTES,
+                timeout_secs: 5,
+                hmac_secret_env: None,
+                virtualhost_path: None,
+            },
+        ];
+
+        let disabled_stateless = StatelessRoutesConfig {
+            search_redirect: Some(SearchRedirectConfig {
+                enabled: false,
+                ..Default::default()
+            }),
+            sitemap_index_redirect: Some(SitemapIndexRedirectConfig {
+                enabled: false,
+                ..Default::default()
+            }),
+            security_txt: Some(SecurityTxtConfig {
+                enabled: false,
+                ..Default::default()
+            }),
+        };
+
+        let app = XsRouter::new(
+            XsAppConfig::from_json_str(FULL_TEST_XS_APP).unwrap(),
+            tmp.path(),
+        )
+        .unwrap()
+        .with_destination_url("srv-slow-abap", slow_upstream.uri())
+        .unwrap()
+        .with_passthrough_proxies(&pt_configs)
+        .unwrap()
+        .with_stateless_routes(&disabled_stateless)
+        .unwrap()
+        .with_delegate_prefixes(vec!["/search".into(), "/.well-known/security.txt".into()])
+        .with_node_backend(NodeBackend::Tcp(*node_fallback.address()))
+        .into_axum_router()
+        .unwrap();
+
+        // 1. Upstream timeout returns 502 Bad Gateway
+        let r_timeout = app
+            .clone()
+            .oneshot(
+                Request::get("/sap/bc/adt/slow")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_timeout.status(), StatusCode::BAD_GATEWAY);
+
+        // 2. Unregistered destination fails closed to Node when Node backend is present
+        let r_missing = app
+            .clone()
+            .oneshot(
+                Request::get("/sap/bc/missing-dest/ping")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::OK);
+        assert_eq!(
+            &r_missing.into_body().collect().await.unwrap().to_bytes()[..],
+            b"node-missing-dest"
+        );
+
+        // 3. Reserved /login path is NEVER hijacked by a misconfigured passthrough proxy
+        let r_login = app
+            .clone()
+            .oneshot(Request::get("/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_login.status(), StatusCode::FOUND);
+
+        // 4. Disabled stateless routes delegate transparently to Node
+        let r_search = app
+            .clone()
+            .oneshot(Request::get("/search").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            &r_search.into_body().collect().await.unwrap().to_bytes()[..],
+            b"node-search"
+        );
+        let r_sec = app
+            .oneshot(
+                Request::get("/.well-known/security.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            &r_sec.into_body().collect().await.unwrap().to_bytes()[..],
+            b"node-sec"
         );
     }
 }

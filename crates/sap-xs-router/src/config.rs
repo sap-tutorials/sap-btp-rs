@@ -198,3 +198,193 @@ impl XsAppConfig {
         Self::from_json_str(&raw)
     }
 }
+
+/// Default maximum request body size for transparent passthrough proxy routes (512 KiB).
+pub const DEFAULT_PASSTHROUGH_MAX_BODY_BYTES: usize = 512 * 1024;
+
+/// Default upstream HTTP timeout in seconds for transparent passthrough proxy routes (30s).
+pub const DEFAULT_PASSTHROUGH_TIMEOUT_SECS: u64 = 30;
+
+/// Default HTTP status code for declarative stateless redirects (`301 Moved Permanently`).
+pub const DEFAULT_STATELESS_REDIRECT_STATUS: u16 = 301;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_passthrough_max_body_bytes() -> usize {
+    DEFAULT_PASSTHROUGH_MAX_BODY_BYTES
+}
+
+const fn default_passthrough_timeout_secs() -> u64 {
+    DEFAULT_PASSTHROUGH_TIMEOUT_SECS
+}
+
+const fn default_stateless_redirect_status() -> u16 {
+    DEFAULT_STATELESS_REDIRECT_STATUS
+}
+
+fn default_search_redirect_path() -> String {
+    "/search".to_string()
+}
+
+fn default_search_redirect_target() -> String {
+    "/tutorial-navigator/".to_string()
+}
+
+fn default_sitemap_index_prefix() -> String {
+    "/sitemap_".to_string()
+}
+
+fn default_sitemap_index_target() -> String {
+    "/sitemap.xml".to_string()
+}
+
+fn default_security_txt_path() -> String {
+    "/.well-known/security.txt".to_string()
+}
+
+/// Declarative transparent passthrough reverse-proxy route (`[[passthrough_proxies]]` in
+/// `approuter-rs.toml`), designed for stateful backends such as SAP ADT (`SAPSE.adt-vscode` /
+/// Eclipse ADT) that require verbatim multi-value `Set-Cookie` and manual `302` redirect handling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassthroughProxyConfig {
+    /// Segment-aware request path prefixes forwarded to `destination`
+    /// (e.g. `["/sap/bc/adt", "/sap/public/bc/icf/logoff"]`).
+    /// Entries ending with `*` perform raw prefix matching.
+    #[serde(default)]
+    pub path_prefixes: Vec<String>,
+    /// Optional paths excluded from Rust passthrough handling so they fail closed to the
+    /// supervised Node `@sap/approuter` process (e.g. `["/sap/bc/adt/core/http/reentranceticket"]`).
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    /// Logical destination name resolved from the MTA `destinations` environment variable
+    /// (e.g. `"srv-mcp-abap-api"`).
+    pub destination: String,
+    /// When `true` (default), preserves ALL multi-value `Set-Cookie` response headers verbatim
+    /// from upstream instead of stripping backend session cookies.
+    #[serde(default = "default_true")]
+    pub preserve_set_cookie: bool,
+    /// Case-insensitive request header name prefixes stripped before forwarding to upstream
+    /// to prevent client spoofing of internal headers (e.g. `["x-abap-user-", "x-abap-auth-"]`).
+    #[serde(default)]
+    pub strip_header_prefixes: Vec<String>,
+    /// Maximum request body size in bytes (default `524288` = 512 KiB). Payloads exceeding this
+    /// limit are rejected with `413 Payload Too Large`.
+    #[serde(default = "default_passthrough_max_body_bytes")]
+    pub max_body_bytes: usize,
+    /// Per-request upstream HTTP timeout in seconds (default `30`).
+    #[serde(default = "default_passthrough_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Optional environment variable name holding the shared HMAC-SHA256 service-auth secret.
+    /// When set and the environment variable is non-empty, outbound requests include signed
+    /// `x-abap-auth-ts` and `x-abap-auth-sig` headers.
+    #[serde(default)]
+    pub hmac_secret_env: Option<String>,
+    /// Optional exact path (e.g. `"/sap/public/bc/icf/virtualhost"`) served directly in Rust
+    /// with `{ "relatedUrls": { "ui": "https://<validated-host>", "api": "<destination-url>" } }`.
+    #[serde(default)]
+    pub virtualhost_path: Option<String>,
+}
+
+/// Declarative stateless public routes (`[stateless_routes]` in `approuter-rs.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatelessRoutesConfig {
+    /// Legacy `/search` entry-point redirect preserving query string.
+    pub search_redirect: Option<SearchRedirectConfig>,
+    /// Legacy AEM sitemap index / numbered shard redirect (`/sitemap_index.xml`, `/sitemap_<n>.xml`).
+    pub sitemap_index_redirect: Option<SitemapIndexRedirectConfig>,
+    /// RFC 9116 `/.well-known/security.txt` responder served directly from Rust.
+    pub security_txt: Option<SecurityTxtConfig>,
+}
+
+/// Configuration for `[stateless_routes.search_redirect]` (mirrors `approuter/lib/search-redirect.js`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchRedirectConfig {
+    /// Whether this stateless redirect is active.
+    pub enabled: bool,
+    /// Exact entry-point path to redirect (matches `<path>` and `<path>/`, NOT deeper `<path>/...`;
+    /// default `"/search"`).
+    #[serde(default = "default_search_redirect_path")]
+    pub path: String,
+    /// Redirect target path/URL (default `"/tutorial-navigator/"`). Query strings are preserved.
+    #[serde(default = "default_search_redirect_target")]
+    pub target: String,
+    /// HTTP redirect status code (default `301`).
+    #[serde(default = "default_stateless_redirect_status")]
+    pub status_code: u16,
+}
+
+impl Default for SearchRedirectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_search_redirect_path(),
+            target: default_search_redirect_target(),
+            status_code: DEFAULT_STATELESS_REDIRECT_STATUS,
+        }
+    }
+}
+
+/// Configuration for `[stateless_routes.sitemap_index_redirect]`
+/// (mirrors `approuter/lib/sitemap-index-redirect.js`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SitemapIndexRedirectConfig {
+    /// Whether this stateless redirect is active.
+    pub enabled: bool,
+    /// Case-insensitive legacy sitemap filename prefix (default `"/sitemap_"`).
+    /// Matches `<prefix>index.xml` and `<prefix><digits>.xml` (case-insensitive) while leaving
+    /// canonical `/sitemap.xml` untouched.
+    #[serde(default = "default_sitemap_index_prefix")]
+    pub prefix: String,
+    /// Canonical sitemap redirect target (default `"/sitemap.xml"`). Query strings are dropped.
+    #[serde(default = "default_sitemap_index_target")]
+    pub target: String,
+    /// HTTP redirect status code (default `301`).
+    #[serde(default = "default_stateless_redirect_status")]
+    pub status_code: u16,
+}
+
+impl Default for SitemapIndexRedirectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            prefix: default_sitemap_index_prefix(),
+            target: default_sitemap_index_target(),
+            status_code: DEFAULT_STATELESS_REDIRECT_STATUS,
+        }
+    }
+}
+
+/// Configuration for `[stateless_routes.security_txt]` (mirrors `approuter/lib/security-txt.js`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityTxtConfig {
+    /// Whether `security.txt` is served directly from Rust.
+    pub enabled: bool,
+    /// Exact URL path to serve (default `"/.well-known/security.txt"`).
+    #[serde(default = "default_security_txt_path")]
+    pub path: String,
+    /// Inline UTF-8 body text (takes precedence over `file` when both are provided).
+    pub body: Option<String>,
+    /// Path to a UTF-8 `security.txt` file on disk (resolved relative to the approuter base dir
+    /// when relative) read once at startup.
+    pub file: Option<String>,
+    /// Optional `Cache-Control` header value (defaults to `"public, max-age=3600"`).
+    pub cache_control: Option<String>,
+}
+
+impl Default for SecurityTxtConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_security_txt_path(),
+            body: None,
+            file: None,
+            cache_control: None,
+        }
+    }
+}

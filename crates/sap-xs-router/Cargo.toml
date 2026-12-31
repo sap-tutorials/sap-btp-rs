@@ -15,7 +15,9 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+hmac.workspace = true
 http.workspace = true
+http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 regex.workspace = true
@@ -24,6 +26,7 @@ sap-btp-env.workspace = true
 sap-btp-oauth.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -31,7 +34,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-http-body-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 wiremock.workspace = true

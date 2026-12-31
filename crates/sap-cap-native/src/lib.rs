@@ -14,20 +14,25 @@ use napi::Result as NapiResult;
 use napi::bindgen_prelude::{Buffer, Float32Array};
 use napi_derive::napi;
 use sap_cap_guardrails::{
-    DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_EXPLORE_BFS_MAX_DEPTH, ExploreGraphEdge, ExploreGraphNode,
-    ExploreIriSegment, GuardrailCategory, MemoryGuardConfig, PageRankConfig, SanitizeHtmlOptions,
+    CsvZipEntry, CycleEdge, DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_EXPLORE_BFS_MAX_DEPTH,
+    ExploreGraphEdge, ExploreGraphNode, ExploreIriSegment, GuardrailCategory, MemoryGuardConfig,
+    PageRankConfig, SafeFetchOptions, SanitizeHtmlOptions, SecretRedactionOptions,
     SparqlGuardConfig, SparqlQueryKind, SparqlRewriteOptions, SqlGuardConfig, SqlRewriteOptions,
     aggregate_co_completions as core_aggregate_co_completions,
+    build_analytics_xlsx as core_build_analytics_xlsx, build_csv_zip as core_build_csv_zip,
     compute_memory_hash as core_compute_memory_hash, compute_pagerank as core_compute_pagerank,
     compute_wcc as core_compute_wcc, convert_rdf_format as core_convert_rdf_format,
     extract_step_text as core_extract_step_text,
     find_explore_bfs_path as core_find_explore_bfs_path,
-    find_near_duplicates as core_find_near_duplicates, is_duplicate_of_any,
+    find_graph_cycles as core_find_graph_cycles, find_near_duplicates as core_find_near_duplicates,
+    is_duplicate_of_any, is_private_ip_address as core_is_private_ip_address,
     jaccard_similarity as core_jaccard_similarity, parse_rdf_quads as core_parse_rdf_quads,
     parse_rss_xml as core_parse_rss_xml,
     parse_sparql_explore_graph as core_parse_sparql_explore_graph,
+    redact_secrets as core_redact_secrets, safe_fetch_url as core_safe_fetch_url,
     sanitize_memory_text as core_sanitize_memory_text,
     sanitize_tutorial_html as core_sanitize_tutorial_html,
+    slice_tutorial_steps as core_slice_tutorial_steps,
     strip_html_to_text as core_strip_html_to_text,
     validate_and_rewrite_readonly_sparql as core_validate_and_rewrite_readonly_sparql,
     validate_and_rewrite_select_sql as core_validate_and_rewrite_select_sql, validate_memory,
@@ -1126,6 +1131,397 @@ pub fn strip_html_to_text(input: String) -> String {
     core_strip_html_to_text(&input)
 }
 
+// =============================================================================
+// Secret Redactor (Item #4)
+// =============================================================================
+
+/// Options for [`redact_secrets`].
+#[napi(object)]
+#[derive(Debug, Default, Clone)]
+pub struct SecretRedactionOptionsJs {
+    /// Preserve leading horizontal indentation per line (defaults to `true`).
+    pub preserve_indentation: Option<bool>,
+    /// Enable Shannon-entropy redaction of unstructured high-entropy tokens (defaults to `false`).
+    pub redact_high_entropy: Option<bool>,
+    /// Alias for `redact_high_entropy` matching `MemoryGuardrailOptions`.
+    pub check_high_entropy: Option<bool>,
+    /// Enable Luhn-validated payment-card redaction (defaults to `false`).
+    pub redact_payment_cards: Option<bool>,
+    /// Alias for `redact_payment_cards` matching `MemoryGuardrailOptions`.
+    pub check_payment_cards: Option<bool>,
+}
+
+/// Per-rule redaction summary returned by [`redact_secrets`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct SecretRedactionRecordJs {
+    /// Stable rule identifier.
+    pub id: String,
+    /// Human-readable rule label.
+    pub label: String,
+    /// Number of matches redacted by this rule.
+    pub count: u32,
+}
+
+/// Output returned by [`redact_secrets`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct SecretRedactionResultJs {
+    /// Normalized and redacted text.
+    pub text: String,
+    /// Per-rule redaction counts.
+    pub redactions: Vec<SecretRedactionRecordJs>,
+}
+
+/// Normalize control/invisible Unicode chars and redact secrets, credentials, and internal
+/// SAP corporate hosts using a single-pass linear-time `RegexSet` pre-filter.
+#[napi]
+pub fn redact_secrets(
+    text: String,
+    options: Option<SecretRedactionOptionsJs>,
+) -> SecretRedactionResultJs {
+    let opts = options.unwrap_or_default();
+    let mut cfg = SecretRedactionOptions::default();
+    if let Some(preserve) = opts.preserve_indentation {
+        cfg.preserve_indentation = preserve;
+    }
+    if let Some(high_entropy) = opts.redact_high_entropy.or(opts.check_high_entropy) {
+        cfg.redact_high_entropy = high_entropy;
+    }
+    if let Some(cards) = opts.redact_payment_cards.or(opts.check_payment_cards) {
+        cfg.redact_payment_cards = cards;
+    }
+
+    let res = core_redact_secrets(&text, &cfg);
+    SecretRedactionResultJs {
+        text: res.text,
+        redactions: res
+            .redactions
+            .into_iter()
+            .map(|r| SecretRedactionRecordJs {
+                id: r.id,
+                label: r.label,
+                count: r.count,
+            })
+            .collect(),
+    }
+}
+
+// =============================================================================
+// DNS-Pinning SSRF-Hardened Fetch (Item #5)
+// =============================================================================
+
+/// Options for [`safe_fetch_url`].
+#[napi(object)]
+#[derive(Default)]
+pub struct SafeFetchOptionsJs {
+    /// Allowed URL protocols (defaults to `["https:"]`).
+    pub allowed_protocols: Option<Vec<String>>,
+    /// Optional case-insensitive hostname allowlist.
+    pub allowed_hosts: Option<Vec<String>>,
+    /// Maximum number of `3xx` redirects to follow (defaults to `3`).
+    pub max_redirects: Option<u32>,
+    /// Per-hop request timeout in milliseconds (defaults to `10000`).
+    pub timeout_ms: Option<u32>,
+    /// Maximum response body size in bytes (defaults to `10485760` = 10 MiB).
+    pub max_body_bytes: Option<u32>,
+    /// HTTP method (defaults to `"GET"`).
+    pub method: Option<String>,
+    /// Optional request headers.
+    pub headers: Option<HashMap<String, String>>,
+    /// Optional request body buffer.
+    pub body: Option<Buffer>,
+}
+
+/// Response returned by [`safe_fetch_url`].
+#[napi(object)]
+pub struct SafeFetchResponseJs {
+    /// HTTP status code.
+    pub status: u32,
+    /// Final URL after any validated redirects.
+    pub final_url: String,
+    /// Lowercased response headers.
+    pub headers: HashMap<String, String>,
+    /// Response body bytes.
+    pub body: Buffer,
+}
+
+/// Return `true` when `host` is a literal private, loopback, link-local, CGNAT, ULA,
+/// multicast, unspecified, documentation, reserved, or IPv4-mapped private IPv6 address.
+#[napi]
+pub fn is_private_ip_address(host: String) -> bool {
+    core_is_private_ip_address(&host)
+}
+
+/// Execute an SSRF-hardened, DNS-pinning outbound HTTP request with per-hop redirect validation
+/// and bounded streaming body size.
+#[napi]
+pub async fn safe_fetch_url(
+    url: String,
+    options: Option<SafeFetchOptionsJs>,
+) -> napi::Result<SafeFetchResponseJs> {
+    let mut cfg = SafeFetchOptions::default();
+    if let Some(opts) = options {
+        if let Some(protocols) = opts.allowed_protocols {
+            cfg.allowed_protocols = protocols;
+        }
+        if let Some(hosts) = opts.allowed_hosts {
+            cfg.allowed_hosts = Some(hosts);
+        }
+        if let Some(max_redirects) = opts.max_redirects {
+            cfg.max_redirects = max_redirects;
+        }
+        if let Some(timeout_ms) = opts.timeout_ms {
+            cfg.timeout_ms = u64::from(timeout_ms);
+        }
+        if let Some(max_body_bytes) = opts.max_body_bytes {
+            cfg.max_body_bytes = max_body_bytes as usize;
+        }
+        if let Some(method) = opts.method {
+            cfg.method = method;
+        }
+        if let Some(headers) = opts.headers {
+            cfg.headers = headers.into_iter().collect();
+        }
+        if let Some(body) = opts.body {
+            cfg.body = Some(body.to_vec());
+        }
+    }
+
+    let res = core_safe_fetch_url(&url, &cfg)
+        .await
+        .map_err(|e| napi::Error::from_reason(format!("[{}] {e}", e.code())))?;
+
+    Ok(SafeFetchResponseJs {
+        status: u32::from(res.status),
+        final_url: res.final_url,
+        headers: res.headers.into_iter().collect(),
+        body: Buffer::from(res.body),
+    })
+}
+
+// =============================================================================
+// Pure-Rust Tutorial Step Slicer (Item #7)
+// =============================================================================
+
+/// A `<pre><code>` block extracted from a tutorial step.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct StepCodeBlockJs {
+    pub language: Option<String>,
+    pub code: String,
+}
+
+/// An `<img>` element extracted from a tutorial step.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct StepImageJs {
+    pub src: String,
+    pub alt: Option<String>,
+}
+
+/// A single variant inside an option/tab group.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct StepOptionVariantJs {
+    pub label: String,
+    pub html: String,
+    pub plain_text: String,
+}
+
+/// An option/tab group inside a tutorial step.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct StepOptionGroupJs {
+    pub group: String,
+    pub variants: Vec<StepOptionVariantJs>,
+}
+
+/// A troubleshooting entry extracted from a tutorial step.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct StepTroubleshootEntryJs {
+    pub title: Option<String>,
+    pub text: String,
+}
+
+/// Structured representation of one sliced tutorial step.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct SlicedTutorialStepJs {
+    pub step_number: u32,
+    pub title: String,
+    pub html: String,
+    pub plain_text: String,
+    pub code_blocks: Vec<StepCodeBlockJs>,
+    pub images: Vec<StepImageJs>,
+    pub option_groups: Vec<StepOptionGroupJs>,
+    pub troubleshoot_entries: Vec<StepTroubleshootEntryJs>,
+}
+
+/// Complete sliced tutorial output returned by [`slice_tutorial_steps`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct SlicedTutorialResultJs {
+    pub total_steps: u32,
+    pub steps: Vec<SlicedTutorialStepJs>,
+}
+
+/// Bounded-gunzip (25 MiB cap) and parse Hugo-rendered tutorial HTML via `scraper`/`html5ever`
+/// into structured per-step records.
+#[napi]
+pub fn slice_tutorial_steps(gz_buffer: Buffer) -> napi::Result<SlicedTutorialResultJs> {
+    let res = core_slice_tutorial_steps(gz_buffer.as_ref()).map_err(napi::Error::from_reason)?;
+    Ok(SlicedTutorialResultJs {
+        total_steps: res.total_steps,
+        steps: res
+            .steps
+            .into_iter()
+            .map(|s| SlicedTutorialStepJs {
+                step_number: s.step_number,
+                title: s.title,
+                html: s.html,
+                plain_text: s.plain_text,
+                code_blocks: s
+                    .code_blocks
+                    .into_iter()
+                    .map(|c| StepCodeBlockJs {
+                        language: c.language,
+                        code: c.code,
+                    })
+                    .collect(),
+                images: s
+                    .images
+                    .into_iter()
+                    .map(|img| StepImageJs {
+                        src: img.src,
+                        alt: img.alt,
+                    })
+                    .collect(),
+                option_groups: s
+                    .option_groups
+                    .into_iter()
+                    .map(|g| StepOptionGroupJs {
+                        group: g.group,
+                        variants: g
+                            .variants
+                            .into_iter()
+                            .map(|v| StepOptionVariantJs {
+                                label: v.label,
+                                html: v.html,
+                                plain_text: v.plain_text,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                troubleshoot_entries: s
+                    .troubleshoot_entries
+                    .into_iter()
+                    .map(|t| StepTroubleshootEntryJs {
+                        title: t.title,
+                        text: t.text,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
+}
+
+// =============================================================================
+// Graph Cycle Detector & Off-Heap CSV-ZIP / XLSX Exporters (Item #11)
+// =============================================================================
+
+/// Directed edge input/output for [`find_graph_cycles`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct CycleEdgeJs {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    pub predicate: Option<String>,
+    pub confidence: f64,
+}
+
+/// Output returned by [`find_graph_cycles`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct GraphCyclesResultJs {
+    pub cycles: Vec<Vec<CycleEdgeJs>>,
+    pub weakest_edges: Vec<String>,
+}
+
+/// A CSV file entry passed to [`build_csv_zip`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct CsvZipEntryJs {
+    pub file_name: String,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// Iterative dense-`u32` directed graph cycle detector with deterministic weakest-edge selection.
+#[napi]
+pub fn find_graph_cycles(edges: Vec<CycleEdgeJs>) -> GraphCyclesResultJs {
+    let core_edges: Vec<CycleEdge> = edges
+        .into_iter()
+        .map(|e| CycleEdge {
+            id: e.id,
+            source: e.source,
+            target: e.target,
+            predicate: e.predicate,
+            confidence: e.confidence,
+        })
+        .collect();
+
+    let out = core_find_graph_cycles(&core_edges);
+    GraphCyclesResultJs {
+        cycles: out
+            .cycles
+            .into_iter()
+            .map(|cycle| {
+                cycle
+                    .into_iter()
+                    .map(|e| CycleEdgeJs {
+                        id: e.id,
+                        source: e.source,
+                        target: e.target,
+                        predicate: e.predicate,
+                        confidence: e.confidence,
+                    })
+                    .collect()
+            })
+            .collect(),
+        weakest_edges: out.weakest_edges,
+    }
+}
+
+/// Build an off-heap Deflate-compressed ZIP archive containing RFC-4180 CSV files.
+#[napi]
+pub fn build_csv_zip(files: Vec<CsvZipEntryJs>) -> napi::Result<Buffer> {
+    let core_files: Vec<CsvZipEntry> = files
+        .into_iter()
+        .map(|f| CsvZipEntry {
+            file_name: f.file_name,
+            headers: f.headers,
+            rows: f.rows,
+        })
+        .collect();
+    let bytes = core_build_csv_zip(&core_files).map_err(napi::Error::from_reason)?;
+    Ok(Buffer::from(bytes))
+}
+
+/// Build an off-heap Excel `.xlsx` analytics workbook with a bold header row.
+#[napi]
+pub fn build_analytics_xlsx(
+    sheet_name: String,
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+) -> napi::Result<Buffer> {
+    let bytes = core_build_analytics_xlsx(&sheet_name, &headers, &rows)
+        .map_err(napi::Error::from_reason)?;
+    Ok(Buffer::from(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1296,12 +1692,12 @@ mod tests {
                 .is_some_and(|s| s.contains(&format!("FROM <{g}>")) && s.contains("LIMIT 25"))
         );
 
-        // RDF bridge
+        // RDF core bridge (N-API Result wrapper is exercised in Node via npm/cap-native/test/cap-native.test.mjs)
         let ttl = "@prefix ex: <https://example.org/> .\nex:a ex:b \"hello\"@en .";
-        let parsed = parse_rdf_quads(ttl.into(), "ttl".into()).expect("parse ttl");
+        let parsed = core_parse_rdf_quads(ttl, "ttl").expect("parse ttl");
         assert_eq!(parsed.quads.len(), 1);
-        let conv = convert_rdf_format(ttl.into(), "ttl".into(), "jsonld".into(), None)
-            .expect("convert ttl->jsonld");
+        let conv =
+            core_convert_rdf_format(ttl, "ttl", "jsonld", None).expect("convert ttl->jsonld");
         assert_eq!(conv.quad_count, 1);
         assert!(conv.output.contains("\"@graph\""));
 
@@ -1323,5 +1719,42 @@ mod tests {
 
         let plain = strip_html_to_text("<b>Hello</b><script>bad()</script>".into());
         assert_eq!(plain, "Hello");
+    }
+
+    #[test]
+    fn secret_redactor_and_private_ip_and_cycles_bridges_work() {
+        let redacted = redact_secrets(
+            "host build.wdf.sap.corp password=mySecretValue123".into(),
+            None,
+        );
+        assert_eq!(
+            redacted.text,
+            "host {{SAP_SYSTEM_HOST}} password=[REDACTED_SECRET]"
+        );
+        assert_eq!(redacted.redactions.len(), 2);
+
+        assert!(is_private_ip_address("169.254.169.254".into()));
+        assert!(is_private_ip_address("::ffff:7f00:1".into()));
+        assert!(!is_private_ip_address("1.1.1.1".into()));
+        assert!(!is_private_ip_address("developers.sap.com".into()));
+
+        let cycles = find_graph_cycles(vec![
+            CycleEdgeJs {
+                id: "e1".into(),
+                source: "a".into(),
+                target: "b".into(),
+                predicate: Some("requires".into()),
+                confidence: 0.9,
+            },
+            CycleEdgeJs {
+                id: "e2".into(),
+                source: "b".into(),
+                target: "a".into(),
+                predicate: Some("requires".into()),
+                confidence: 0.3,
+            },
+        ]);
+        assert_eq!(cycles.cycles.len(), 1);
+        assert_eq!(cycles.weakest_edges, vec!["e2"]);
     }
 }

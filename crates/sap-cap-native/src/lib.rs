@@ -1454,7 +1454,10 @@ pub struct GraphCyclesResultJs {
 #[napi(object)]
 #[derive(Debug, Clone)]
 pub struct CsvZipEntryJs {
-    pub file_name: String,
+    /// Entry filename inside the ZIP archive (alias: `fileName`).
+    pub name: Option<String>,
+    /// Alias for `name`.
+    pub file_name: Option<String>,
     pub headers: Vec<String>,
     pub rows: Vec<Vec<String>>,
 }
@@ -1498,14 +1501,18 @@ pub fn find_graph_cycles(edges: Vec<CycleEdgeJs>) -> GraphCyclesResultJs {
 /// Build an off-heap Deflate-compressed ZIP archive containing RFC-4180 CSV files.
 #[napi]
 pub fn build_csv_zip(files: Vec<CsvZipEntryJs>) -> napi::Result<Buffer> {
-    let core_files: Vec<CsvZipEntry> = files
-        .into_iter()
-        .map(|f| CsvZipEntry {
-            file_name: f.file_name,
+    let mut core_files: Vec<CsvZipEntry> = Vec::with_capacity(files.len());
+    for f in files {
+        let file_name = f
+            .name
+            .or(f.file_name)
+            .ok_or_else(|| napi::Error::from_reason("CsvZipEntry requires 'name' or 'fileName'"))?;
+        core_files.push(CsvZipEntry {
+            file_name,
             headers: f.headers,
             rows: f.rows,
-        })
-        .collect();
+        });
+    }
     let bytes = core_build_csv_zip(&core_files).map_err(napi::Error::from_reason)?;
     Ok(Buffer::from(bytes))
 }

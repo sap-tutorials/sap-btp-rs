@@ -4,11 +4,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
-use http::header::HeaderName;
+use http::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
 use crate::blob_store::{validate_sql_identifier, validate_table_identifier};
 use crate::error::{CapEdgeError, Result};
+use crate::graphql_guard::GraphqlGuardConfig;
+use crate::json_waf::JsonWafConfig;
 use crate::media_access::MediaAccessConfig;
 
 /// Default off-heap BLOB cache capacity (64 MiB).
@@ -102,6 +104,15 @@ pub struct CapEdgeConfig {
     /// rate limiting safely falls back to the TCP socket peer without trusting `X-Forwarded-For`.
     #[serde(default)]
     pub trusted_proxy_chain: Option<Vec<Vec<String>>>,
+
+    /// Optional pre-V8 streaming JSON-shape WAF (`[json_waf]`, default disabled).
+    #[serde(default)]
+    pub json_waf: JsonWafConfig,
+
+    /// Optional pre-V8 GraphQL depth, complexity, and introspection guard
+    /// (`[graphql_guard]`, default disabled).
+    #[serde(default)]
+    pub graphql_guard: GraphqlGuardConfig,
 }
 
 impl Default for CapEdgeConfig {
@@ -118,6 +129,8 @@ impl Default for CapEdgeConfig {
             proxy_cache: Vec::new(),
             proxy_cache_max_bytes: DEFAULT_PROXY_CACHE_MAX_BYTES,
             trusted_proxy_chain: None,
+            json_waf: JsonWafConfig::default(),
+            graphql_guard: GraphqlGuardConfig::default(),
         }
     }
 }
@@ -161,6 +174,9 @@ impl CapEdgeConfig {
         for rule in &self.proxy_cache {
             rule.validate()?;
         }
+
+        self.json_waf.validate()?;
+        self.graphql_guard.validate()?;
 
         Ok(())
     }
@@ -300,6 +316,13 @@ pub struct BlobRouteConfig {
     #[serde(default)]
     pub key_prefix: Option<String>,
 
+    /// Optional authoritative `Content-Type` overrides keyed by resolved storage key
+    /// (e.g. `"page-sitemap-xml" => "application/xml; charset=utf-8"`). When an entry matches
+    /// the resolved BLOB storage key, it takes precedence over the database `MIMETYPE` column
+    /// on both HANA fetches and off-heap `moka` cache hits.
+    #[serde(default)]
+    pub mime_map: HashMap<String, String>,
+
     /// When `true` (default), a HANA BLOB miss forwards the request cleanly to CAP `cds-serve`
     /// (preserving CAP's baked page-fallback snapshots, styled 404s, and slug-rename redirects).
     /// When `false`, a HANA BLOB miss returns `404 Not Found` directly from the Rust edge.
@@ -340,6 +363,7 @@ impl BlobRouteConfig {
             bypass_status_values: default_bypass_status_values(),
             key_map: HashMap::new(),
             key_prefix: None,
+            mime_map: HashMap::new(),
             passthrough_on_miss: true,
         }
     }
@@ -382,7 +406,41 @@ impl BlobRouteConfig {
                 "blob route key_prefix contains forbidden control characters: {prefix:?}"
             )));
         }
+        for (storage_key, mime) in &self.mime_map {
+            let trimmed_mime = mime.trim();
+            if storage_key.trim().is_empty()
+                || storage_key.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || trimmed_mime.is_empty()
+                || trimmed_mime
+                    .bytes()
+                    .any(|b| b == b'\r' || b == b'\n' || b == 0)
+                || HeaderValue::from_str(trimmed_mime).is_err()
+            {
+                return Err(CapEdgeError::Config(format!(
+                    "invalid mime_map entry ({storage_key:?} => {mime:?}): key and MIME header value must be non-empty and valid"
+                )));
+            }
+        }
         self.validate_identifiers()
+    }
+
+    /// Resolve an authoritative `Content-Type` override from [`Self::mime_map`] for `lookup_key`,
+    /// taking precedence over the database `MIMETYPE` column when present.
+    #[must_use]
+    pub fn resolve_mime_override(&self, lookup_key: &str) -> Option<&str> {
+        if self.mime_map.is_empty() {
+            return None;
+        }
+        if let Some(val) = self.mime_map.get(lookup_key) {
+            return Some(val.as_str());
+        }
+        if lookup_key.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = lookup_key.to_ascii_lowercase();
+            if let Some(val) = self.mime_map.get(&lower) {
+                return Some(val.as_str());
+            }
+        }
+        None
     }
 
     /// Validate all SQL table and column identifiers against injection.
@@ -1250,5 +1308,122 @@ passthrough_on_miss = false
         let cfg = CapEdgeConfig::from_toml_str(toml).expect("valid config");
         assert!(cfg.blob_routes[0].passthrough_on_miss);
         assert!(!cfg.blob_routes[1].passthrough_on_miss);
+    }
+
+    #[test]
+    fn parses_json_waf_graphql_guard_and_blob_mime_map_toml() {
+        let toml = r#"
+[json_waf]
+enabled = true
+path_prefixes = ["/mcp", "/a2a", "/chat/stream"]
+max_body_bytes = 65536
+max_depth = 12
+max_keys = 250
+max_array_len = 200
+
+[graphql_guard]
+enabled = true
+public_paths = ["/graphql/public"]
+auth_paths = ["/graphql"]
+max_body_bytes = 65536
+max_depth = 10
+max_complexity = 500
+block_introspection_on_public = true
+
+[[blob_routes]]
+path_prefix = "/content/pages/"
+table = "COM_SAP_DEVELOPERS_IMS_CONTENTCURRENT"
+
+[blob_routes.key_map]
+"/sitemap.xml" = "page-sitemap-xml"
+"/index.xml" = "page-index-xml"
+"/llms.txt" = "page-llms-txt"
+"/llms-full.txt" = "page-llms-full-txt"
+
+[blob_routes.mime_map]
+"page-sitemap-xml" = "application/xml; charset=utf-8"
+"page-index-xml" = "application/rss+xml; charset=utf-8"
+"page-llms-txt" = "text/plain; charset=utf-8"
+"page-llms-full-txt" = "text/markdown; charset=utf-8"
+"#;
+        let cfg = CapEdgeConfig::from_toml_str(toml).expect("valid config");
+
+        assert!(cfg.json_waf.enabled);
+        assert_eq!(
+            cfg.json_waf.path_prefixes,
+            vec!["/mcp", "/a2a", "/chat/stream"]
+        );
+        assert_eq!(cfg.json_waf.max_body_bytes, 65_536);
+        assert_eq!(cfg.json_waf.max_depth, 12);
+        assert_eq!(cfg.json_waf.max_keys, 250);
+        assert_eq!(cfg.json_waf.max_array_len, 200);
+
+        assert!(cfg.graphql_guard.enabled);
+        assert_eq!(cfg.graphql_guard.public_paths, vec!["/graphql/public"]);
+        assert_eq!(cfg.graphql_guard.auth_paths, vec!["/graphql"]);
+        assert_eq!(cfg.graphql_guard.max_body_bytes, 65_536);
+        assert_eq!(cfg.graphql_guard.max_depth, 10);
+        assert_eq!(cfg.graphql_guard.max_complexity, 500);
+        assert!(cfg.graphql_guard.block_introspection_on_public);
+
+        let route = &cfg.blob_routes[0];
+        assert_eq!(
+            route.resolve_mime_override("page-sitemap-xml"),
+            Some("application/xml; charset=utf-8")
+        );
+        assert_eq!(
+            route.resolve_mime_override("page-index-xml"),
+            Some("application/rss+xml; charset=utf-8")
+        );
+        assert_eq!(
+            route.resolve_mime_override("page-llms-txt"),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            route.resolve_mime_override("page-llms-full-txt"),
+            Some("text/markdown; charset=utf-8")
+        );
+        assert_eq!(route.resolve_mime_override("page-browse"), None);
+    }
+
+    #[test]
+    fn defaults_disable_json_waf_and_graphql_guard_and_reject_invalid_configs() {
+        let minimal = CapEdgeConfig::from_toml_str("").expect("empty toml uses defaults");
+        assert!(!minimal.json_waf.enabled);
+        assert_eq!(minimal.json_waf.max_body_bytes, 262_144);
+        assert_eq!(minimal.json_waf.max_depth, 16);
+        assert_eq!(minimal.json_waf.max_keys, 500);
+        assert_eq!(minimal.json_waf.max_array_len, 500);
+        assert!(!minimal.graphql_guard.enabled);
+        assert_eq!(minimal.graphql_guard.max_body_bytes, 131_072);
+        assert_eq!(minimal.graphql_guard.max_depth, 15);
+        assert_eq!(minimal.graphql_guard.max_complexity, 1_000);
+        assert!(!minimal.graphql_guard.block_introspection_on_public);
+
+        // Invalid mime_map control character / CRLF injection must be rejected.
+        let bad_mime = r#"
+[[blob_routes]]
+path_prefix = "/content/pages/"
+table = "CONTENTCURRENT"
+[blob_routes.mime_map]
+"page-sitemap-xml" = "application/xml\r\nX-Injected: evil"
+"#;
+        assert!(CapEdgeConfig::from_toml_str(bad_mime).is_err());
+
+        // Invalid json_waf prefix (missing leading '/') must be rejected.
+        let bad_waf = r#"
+[json_waf]
+enabled = true
+path_prefixes = ["mcp"]
+"#;
+        assert!(CapEdgeConfig::from_toml_str(bad_waf).is_err());
+
+        // Invalid graphql_guard zero depth must be rejected.
+        let bad_gql = r#"
+[graphql_guard]
+enabled = true
+max_depth = 0
+"#;
+        assert!(CapEdgeConfig::from_toml_str(bad_gql).is_err());
     }
 }

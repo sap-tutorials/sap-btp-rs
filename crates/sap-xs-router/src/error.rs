@@ -108,6 +108,10 @@ pub enum XsRouterError {
     /// Failed to flush redirect hit-counter batch to upstream.
     #[error("redirect hit-counter flush failed: {0}")]
     RedirectHitFlush(String),
+
+    /// Invalid declarative router configuration (e.g. passthrough proxy or stateless route).
+    #[error("invalid router configuration: {0}")]
+    InvalidConfig(String),
 }
 
 /// Convenience result alias for `sap-xs-router`.

@@ -26,8 +26,8 @@ use sap_img_cdn::{ImgCdnConfig, ImgCdnService, img_cdn_handler};
 use sap_xs_router::{
     DEFAULT_HITS_FLUSH_INTERVAL, DEFAULT_REDIRECT_HTTP_TIMEOUT, DEFAULT_REDIRECT_REFRESH_INTERVAL,
     DynamicRedirectConfig, DynamicRedirectHandles, DynamicRedirects, NodeBackend, NodeSupervisor,
-    RedirectEngine, RedirectRule, RouteHeaderRule, StaticDirIndex, SupervisorConfig, XsAppConfig,
-    XsRouter, pick_free_loopback_port,
+    PassthroughProxyConfig, RedirectEngine, RedirectRule, RouteHeaderRule, StatelessRoutesConfig,
+    StaticDirIndex, SupervisorConfig, XsAppConfig, XsRouter, pick_free_loopback_port,
 };
 use serde::Deserialize;
 use tokio::net::TcpListener;
@@ -106,6 +106,12 @@ struct WrapperTomlConfig {
     pub img_cdn: Option<ImgCdnTomlConfig>,
     /// Optional dynamic redirect table polling and hit-counter batch flushing.
     pub redirects: Option<RedirectsTomlConfig>,
+    /// Optional transparent passthrough reverse-proxy routes (e.g. SAP ADT endpoints preserving
+    /// multi-value `Set-Cookie` headers and manual `302` redirects).
+    pub passthrough_proxies: Vec<PassthroughProxyConfig>,
+    /// Optional declarative stateless public routes (`search_redirect`, `sitemap_index_redirect`,
+    /// `security_txt`).
+    pub stateless_routes: Option<StatelessRoutesConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -560,6 +566,37 @@ async fn main() -> ExitCode {
         xs_router = xs_router.with_delegate_prefixes(wrapper_cfg.delegate_prefixes);
     }
 
+    if !wrapper_cfg.passthrough_proxies.is_empty() {
+        info!(
+            count = wrapper_cfg.passthrough_proxies.len(),
+            "configured transparent passthrough proxy routes"
+        );
+        xs_router = match xs_router.with_passthrough_proxies(&wrapper_cfg.passthrough_proxies) {
+            Ok(r) => r,
+            Err(err) => {
+                error!(error = %err, "failed to configure passthrough_proxies");
+                if let Some(sup) = supervisor {
+                    let _ = sup.shutdown().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+    }
+
+    if let Some(stateless_cfg) = &wrapper_cfg.stateless_routes {
+        info!("configured declarative stateless public routes");
+        xs_router = match xs_router.with_stateless_routes(stateless_cfg) {
+            Ok(r) => r,
+            Err(err) => {
+                error!(error = %err, "failed to configure stateless_routes");
+                if let Some(sup) = supervisor {
+                    let _ = sup.shutdown().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+    }
+
     for splice in wrapper_cfg.csp_splices {
         xs_router = xs_router.with_header_rule(RouteHeaderRule::csp_splice(
             splice.path_prefix,
@@ -985,5 +1022,95 @@ authorize_path = "/v2/media-access"
         // Missing destination leaves authorize_url as None
         let missing = resolve_img_cdn_config(custom_cfg.img_cdn.as_ref(), |_| None);
         assert!(missing.authorize_url.is_none());
+    }
+
+    #[test]
+    fn loads_passthrough_proxies_and_stateless_routes_from_wrapper_toml() {
+        let cfg: WrapperTomlConfig = toml::from_str(
+            r#"
+[[passthrough_proxies]]
+path_prefixes = ["/sap/bc/adt", "/sap/public/bc/icf/logoff"]
+exclude_paths = ["/sap/bc/adt/core/http/reentranceticket"]
+destination = "srv-mcp-abap-api"
+strip_header_prefixes = ["x-abap-user-", "x-abap-auth-"]
+hmac_secret_env = "ABAP_WORKSPACE_API_KEY"
+virtualhost_path = "/sap/public/bc/icf/virtualhost"
+
+[[passthrough_proxies]]
+path_prefixes = ["/custom/passthrough"]
+destination = "custom-api"
+preserve_set_cookie = false
+max_body_bytes = 65536
+timeout_secs = 15
+
+[stateless_routes.search_redirect]
+enabled = true
+path = "/search"
+target = "/tutorial-navigator/"
+
+[stateless_routes.sitemap_index_redirect]
+enabled = true
+prefix = "/sitemap_"
+target = "/sitemap.xml"
+status_code = 308
+
+[stateless_routes.security_txt]
+enabled = true
+path = "/.well-known/security.txt"
+body = "Contact: https://www.sap.com/report-a-vulnerability\n"
+cache_control = "public, max-age=1800"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.passthrough_proxies.len(), 2);
+        let adt = &cfg.passthrough_proxies[0];
+        assert_eq!(
+            adt.path_prefixes,
+            vec!["/sap/bc/adt", "/sap/public/bc/icf/logoff"]
+        );
+        assert_eq!(
+            adt.exclude_paths,
+            vec!["/sap/bc/adt/core/http/reentranceticket"]
+        );
+        assert_eq!(adt.destination, "srv-mcp-abap-api");
+        assert!(adt.preserve_set_cookie);
+        assert_eq!(adt.max_body_bytes, 524_288);
+        assert_eq!(adt.timeout_secs, 30);
+        assert_eq!(
+            adt.hmac_secret_env.as_deref(),
+            Some("ABAP_WORKSPACE_API_KEY")
+        );
+        assert_eq!(
+            adt.virtualhost_path.as_deref(),
+            Some("/sap/public/bc/icf/virtualhost")
+        );
+
+        let custom = &cfg.passthrough_proxies[1];
+        assert!(!custom.preserve_set_cookie);
+        assert_eq!(custom.max_body_bytes, 65_536);
+        assert_eq!(custom.timeout_secs, 15);
+
+        let stateless = cfg.stateless_routes.as_ref().unwrap();
+        let search = stateless.search_redirect.as_ref().unwrap();
+        assert!(search.enabled);
+        assert_eq!(search.path, "/search");
+        assert_eq!(search.target, "/tutorial-navigator/");
+        assert_eq!(search.status_code, 301);
+
+        let sitemap = stateless.sitemap_index_redirect.as_ref().unwrap();
+        assert!(sitemap.enabled);
+        assert_eq!(sitemap.prefix, "/sitemap_");
+        assert_eq!(sitemap.target, "/sitemap.xml");
+        assert_eq!(sitemap.status_code, 308);
+
+        let sec = stateless.security_txt.as_ref().unwrap();
+        assert!(sec.enabled);
+        assert_eq!(sec.path, "/.well-known/security.txt");
+        assert_eq!(
+            sec.body.as_deref(),
+            Some("Contact: https://www.sap.com/report-a-vulnerability\n")
+        );
+        assert_eq!(sec.cache_control.as_deref(), Some("public, max-age=1800"));
     }
 }

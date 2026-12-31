@@ -10,10 +10,11 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::response::Response;
 use http::header::{
-    CONNECTION, COOKIE, HOST, HeaderName, HeaderValue, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION,
-    SET_COOKIE, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+    CONNECTION, CONTENT_LENGTH, COOKIE, HOST, HeaderName, HeaderValue, PROXY_AUTHENTICATE,
+    PROXY_AUTHORIZATION, SET_COOKIE, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, Request, StatusCode};
+use http_body_util::BodyExt as _;
 use hyper_util::rt::TokioIo;
 use reqwest::redirect::Policy;
 use sap_btp_env::ensure_rustls_ring_provider;
@@ -23,6 +24,7 @@ use uuid::Uuid;
 
 use crate::error::{Result, XsRouterError};
 use crate::matcher::validate_pathname;
+use crate::passthrough::{CompiledPassthroughProxy, payload_too_large_response};
 
 /// Default upstream HTTP proxy request timeout.
 pub const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -179,6 +181,92 @@ impl ReverseProxy {
         }
         self.proxy_http(&self.http_client, target_url, req, peer_ip, false)
             .await
+    }
+
+    /// Transparently reverse-proxy a request for a [`CompiledPassthroughProxy`] route (e.g. SAP ADT).
+    ///
+    /// Preserves multi-value `Set-Cookie` headers when `rule.preserve_set_cookie()` is `true`,
+    /// never follows `3xx` redirects, strips hop-by-hop and configured untrusted header prefixes,
+    /// enforces `rule.max_body_bytes()` with `413 Payload Too Large`, optionally attaches
+    /// HMAC-SHA256 service-auth headers (`x-abap-auth-ts` / `x-abap-auth-sig`), and streams the
+    /// upstream response body without buffering.
+    pub async fn proxy_passthrough(
+        &self,
+        destination_base: &Url,
+        rule: &CompiledPassthroughProxy,
+        req: Request<Body>,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<Response> {
+        let (parts, mut body) = req.into_parts();
+        let original_pq = parts
+            .uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str)
+            .to_string();
+        let target_url = build_target_url(destination_base, &original_pq)?;
+
+        let max_body_bytes = rule.max_body_bytes();
+        if let Some(cl_val) = parts.headers.get(CONTENT_LENGTH)
+            && let Ok(cl_str) = cl_val.to_str()
+            && let Ok(cl) = cl_str.trim().parse::<usize>()
+            && cl > max_body_bytes
+        {
+            return Ok(payload_too_large_response(max_body_bytes));
+        }
+
+        let mut raw_body = Vec::new();
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|e| {
+                XsRouterError::ProxyTransport(format!("passthrough request body read failed: {e}"))
+            })?;
+            if let Ok(data) = frame.into_data() {
+                if raw_body.len().saturating_add(data.len()) > max_body_bytes {
+                    return Ok(payload_too_large_response(max_body_bytes));
+                }
+                raw_body.extend_from_slice(&data);
+            }
+        }
+
+        let mut forward_headers = filter_hop_by_hop_headers(&parts.headers, false);
+        forward_headers.remove(CONTENT_LENGTH);
+        rule.strip_untrusted_request_headers(&mut forward_headers);
+        inject_forwarded_headers(&mut forward_headers, &parts.headers, &parts.uri, peer_ip);
+        rule.sign_outbound_headers(&mut forward_headers, &parts.method, &original_pq, &raw_body);
+
+        let mut req_builder = self
+            .delegate_client
+            .request(parts.method, target_url)
+            .timeout(rule.timeout())
+            .headers(forward_headers);
+        if !raw_body.is_empty() {
+            req_builder = req_builder.body(raw_body);
+        }
+
+        let upstream_res = req_builder
+            .send()
+            .await
+            .map_err(|e| XsRouterError::ProxyTransport(e.to_string()))?;
+
+        let status = upstream_res.status();
+        let mut resp_headers = filter_hop_by_hop_headers(upstream_res.headers(), false);
+        if !rule.preserve_set_cookie() {
+            sanitize_destination_response_headers(
+                &mut resp_headers,
+                &self.session_cookie_name,
+                &self.platform_cookie_name,
+            );
+        }
+
+        let mut builder = Response::builder().status(status);
+        if let Some(map) = builder.headers_mut() {
+            for (name, value) in &resp_headers {
+                map.append(name.clone(), value.clone());
+            }
+        }
+
+        builder
+            .body(Body::from_stream(upstream_res.bytes_stream()))
+            .map_err(|e| XsRouterError::ProxyTransport(format!("failed to build response: {e}")))
     }
 
     /// Delegate a request verbatim (preserving original path & query, session cookies, and 302 redirects)
@@ -892,7 +980,6 @@ fn inject_forwarded_headers(
 
 #[cfg(test)]
 mod tests {
-    use http_body_util::BodyExt as _;
     use wiremock::matchers::{header, header_exists, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

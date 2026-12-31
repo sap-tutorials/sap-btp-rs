@@ -635,7 +635,8 @@ export interface GraphCyclesResult {
 }
 
 export interface CsvZipEntry {
-  fileName: string;
+  name?: string;
+  fileName?: string;
   headers: string[];
   rows: string[][];
 }

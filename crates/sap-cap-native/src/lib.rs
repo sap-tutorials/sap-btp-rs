@@ -7,21 +7,30 @@
 //! - [`validate_readonly_sparql`] (`spargebra` SPARQL 1.1 read-only & SSRF guard)
 //! - [`aggregate_co_completions`] / [`compute_pagerank`] / [`compute_wcc`] / [`extract_step_text`]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use napi::Error as NapiError;
+use napi::Result as NapiResult;
 use napi::bindgen_prelude::{Buffer, Float32Array};
 use napi_derive::napi;
 use sap_cap_guardrails::{
     DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_EXPLORE_BFS_MAX_DEPTH, ExploreGraphEdge, ExploreGraphNode,
-    ExploreIriSegment, GuardrailCategory, MemoryGuardConfig, PageRankConfig, SparqlGuardConfig,
-    SparqlQueryKind, SqlGuardConfig, aggregate_co_completions as core_aggregate_co_completions,
+    ExploreIriSegment, GuardrailCategory, MemoryGuardConfig, PageRankConfig, SanitizeHtmlOptions,
+    SparqlGuardConfig, SparqlQueryKind, SparqlRewriteOptions, SqlGuardConfig, SqlRewriteOptions,
+    aggregate_co_completions as core_aggregate_co_completions,
     compute_memory_hash as core_compute_memory_hash, compute_pagerank as core_compute_pagerank,
-    compute_wcc as core_compute_wcc, extract_step_text as core_extract_step_text,
+    compute_wcc as core_compute_wcc, convert_rdf_format as core_convert_rdf_format,
+    extract_step_text as core_extract_step_text,
     find_explore_bfs_path as core_find_explore_bfs_path,
     find_near_duplicates as core_find_near_duplicates, is_duplicate_of_any,
-    jaccard_similarity as core_jaccard_similarity,
+    jaccard_similarity as core_jaccard_similarity, parse_rdf_quads as core_parse_rdf_quads,
+    parse_rss_xml as core_parse_rss_xml,
     parse_sparql_explore_graph as core_parse_sparql_explore_graph,
-    sanitize_memory_text as core_sanitize_memory_text, validate_memory,
+    sanitize_memory_text as core_sanitize_memory_text,
+    sanitize_tutorial_html as core_sanitize_tutorial_html,
+    strip_html_to_text as core_strip_html_to_text,
+    validate_and_rewrite_readonly_sparql as core_validate_and_rewrite_readonly_sparql,
+    validate_and_rewrite_select_sql as core_validate_and_rewrite_select_sql, validate_memory,
     validate_readonly_sparql as core_validate_readonly_sparql,
     validate_select_sql as core_validate_select_sql,
 };
@@ -704,6 +713,419 @@ pub fn find_explore_bfs_path(
     })
 }
 
+/// Options for [`validate_and_rewrite_select_sql`].
+#[napi(object)]
+#[derive(Debug, Default)]
+pub struct SqlRewriteOptionsJs {
+    /// Optional case-insensitive table allowlist (in-scope local CTEs are allowed automatically).
+    pub allowed_tables: Option<Vec<String>>,
+    /// Override default blocked system schemas (`SYS`, `SYS_BIC`, `PUBLIC`, `INFORMATION_SCHEMA`, ...).
+    pub blocked_schemas: Option<Vec<String>>,
+    /// Optional per-table column allowlist (`{ TableName: ['col1', 'col2'] }`).
+    pub allowed_columns: Option<HashMap<String, Vec<String>>>,
+    /// Optional per-table column denylist (`{ TableName: ['secret_col'] }`).
+    pub disallowed_columns: Option<HashMap<String, Vec<String>>>,
+    /// Optional case-insensitive scalar/aggregate/table function allowlist.
+    pub allowed_functions: Option<Vec<String>>,
+    /// Override default blocked HANA special registers (`SYSTEM_USER`, `CURRENT_USER`, ...).
+    pub blocked_registers: Option<Vec<String>>,
+    /// Permit nested subqueries (defaults to `true`).
+    pub allow_subqueries: Option<bool>,
+    /// Maximum allowed `LIMIT` (defaults to `10_000`; set `0` to disable cap).
+    pub max_limit: Option<u32>,
+    /// Default outer `LIMIT` injected when absent (`0` disables default injection).
+    pub default_limit: Option<u32>,
+    /// Maximum SQL character length (defaults to `16_384`; set `0` to disable).
+    pub max_length: Option<u32>,
+}
+
+/// Result returned by [`validate_and_rewrite_select_sql`].
+#[napi(object)]
+#[derive(Debug)]
+pub struct SqlRewriteResultJs {
+    /// `true` when the query AST passed all validation policies.
+    pub valid: bool,
+    /// Alias of `valid`.
+    pub allowed: bool,
+    /// Diagnostic rejection message when `valid` is `false`.
+    pub reason: Option<String>,
+    /// Canonical SQL re-emitted directly from the validated `sqlparser` AST.
+    pub canonical_sql: Option<String>,
+    /// Deduplicated physical tables referenced outside locally defined CTEs.
+    pub tables_referenced: Vec<String>,
+    /// Projected column names or aliases on the outer query (empty for `SELECT *`).
+    pub selected_columns: Vec<String>,
+    /// Whether the rewritten outer query has a `LIMIT` / `FETCH FIRST` / `TOP` clause.
+    pub has_limit: bool,
+    /// Effective numeric `LIMIT` applied to the outer query after clamping/injection.
+    pub applied_limit: Option<u32>,
+}
+
+/// Validate and canonically rewrite a single read-only `SELECT` SQL query via `sqlparser` AST.
+#[napi]
+pub fn validate_and_rewrite_select_sql(
+    sql: String,
+    options: Option<SqlRewriteOptionsJs>,
+) -> SqlRewriteResultJs {
+    let opts = options.unwrap_or_default();
+    let mut core_opts = SqlRewriteOptions::default();
+
+    if let Some(tables) = opts.allowed_tables {
+        core_opts.allowed_tables = Some(tables);
+    }
+    if let Some(schemas) = opts.blocked_schemas {
+        core_opts.blocked_schemas = Some(schemas);
+    }
+    if let Some(cols) = opts.allowed_columns {
+        core_opts.allowed_columns = Some(cols);
+    }
+    if let Some(cols) = opts.disallowed_columns {
+        core_opts.disallowed_columns = Some(cols);
+    }
+    if let Some(fns) = opts.allowed_functions {
+        core_opts.allowed_functions = Some(fns);
+    }
+    if let Some(regs) = opts.blocked_registers {
+        core_opts.blocked_registers = Some(regs);
+    }
+    if let Some(allow_sub) = opts.allow_subqueries {
+        core_opts.allow_subqueries = allow_sub;
+    }
+    if let Some(limit) = opts.max_limit {
+        core_opts.max_limit = if limit == 0 {
+            None
+        } else {
+            Some(u64::from(limit))
+        };
+    }
+    if let Some(def_limit) = opts.default_limit {
+        core_opts.default_limit = if def_limit == 0 {
+            None
+        } else {
+            Some(u64::from(def_limit))
+        };
+    }
+    if let Some(max_len) = opts.max_length {
+        core_opts.max_length = if max_len == 0 {
+            None
+        } else {
+            Some(max_len as usize)
+        };
+    }
+
+    let res = core_validate_and_rewrite_select_sql(&sql, &core_opts);
+    SqlRewriteResultJs {
+        valid: res.allowed,
+        allowed: res.allowed,
+        reason: res.reason,
+        canonical_sql: res.canonical_sql,
+        tables_referenced: res.tables_referenced,
+        selected_columns: res.selected_columns,
+        has_limit: res.has_limit,
+        applied_limit: res.applied_limit.and_then(|v| u32::try_from(v).ok()),
+    }
+}
+
+/// Options for [`validate_and_rewrite_readonly_sparql`].
+#[napi(object)]
+#[derive(Debug, Default)]
+pub struct SparqlRewriteOptionsJs {
+    /// Permit `SERVICE <...>` federation clauses (defaults to `false`).
+    pub allow_service_federation: Option<bool>,
+    /// Permit `ASK` queries (defaults to `true`).
+    pub allow_ask: Option<bool>,
+    /// Permit `CONSTRUCT` queries (defaults to `true`).
+    pub allow_construct: Option<bool>,
+    /// Permit `DESCRIBE` queries (defaults to `false`).
+    pub allow_describe: Option<bool>,
+    /// Permit unbounded `*` / `+` property paths (defaults to `false`).
+    pub allow_unbounded_paths: Option<bool>,
+    /// Optional allowlist of named-graph IRIs permitted in `GRAPH`, `FROM`, and `FROM NAMED`.
+    pub allowed_graphs: Option<Vec<String>>,
+    /// Optional default graph IRIs injected as `FROM <iri>` / `FROM NAMED <iri>`.
+    pub default_from_graphs: Option<Vec<String>>,
+    /// Maximum triple patterns counted across the entire query (defaults to `30`; `0` disables).
+    pub max_triple_patterns: Option<u32>,
+    /// Maximum `LIMIT` clamped/injected on root & nested subqueries (defaults to `100`; `0` disables).
+    pub max_limit: Option<u32>,
+    /// Maximum allowed `OFFSET` (defaults to `10_000`; `0` disables).
+    pub max_offset: Option<u32>,
+    /// Maximum SPARQL character length (defaults to `16_000`; `0` disables).
+    pub max_length: Option<u32>,
+}
+
+/// Result returned by [`validate_and_rewrite_readonly_sparql`].
+#[napi(object)]
+#[derive(Debug)]
+pub struct SparqlRewriteResultJs {
+    /// `true` when the SPARQL 1.1 AST passed all validation policies.
+    pub valid: bool,
+    /// Alias of `valid`.
+    pub allowed: bool,
+    /// Detected SPARQL query kind (`"SELECT"`, `"ASK"`, `"CONSTRUCT"`, `"DESCRIBE"`).
+    pub query_kind: Option<String>,
+    /// Diagnostic rejection message when `valid` is `false`.
+    pub reason: Option<String>,
+    /// Machine-readable error code when `valid` is `false`.
+    pub error_code: Option<String>,
+    /// Canonical SPARQL 1.1 query re-emitted directly from the validated `spargebra` AST.
+    pub rewritten_sparql: Option<String>,
+    /// Whether the rewritten top-level query has a `LIMIT` clause.
+    pub has_limit: bool,
+    /// Original top-level `LIMIT` before clamping/injection, if present.
+    pub original_limit: Option<u32>,
+    /// Effective top-level `LIMIT` applied after clamping/injection, if any.
+    pub applied_limit: Option<u32>,
+    /// Total triple patterns counted across all BGPs, paths, and nested clauses.
+    pub triple_pattern_count: u32,
+    /// Whether any `SERVICE` clause appeared anywhere in the algebra tree.
+    pub has_service_clause: bool,
+}
+
+/// Validate and canonically rewrite a read-only SPARQL 1.1 query via `spargebra` AST.
+#[napi]
+pub fn validate_and_rewrite_readonly_sparql(
+    sparql: String,
+    options: Option<SparqlRewriteOptionsJs>,
+) -> SparqlRewriteResultJs {
+    let opts = options.unwrap_or_default();
+    let mut core_opts = SparqlRewriteOptions::default();
+
+    if let Some(v) = opts.allow_service_federation {
+        core_opts.allow_service_federation = v;
+    }
+    if let Some(v) = opts.allow_ask {
+        core_opts.allow_ask = v;
+    }
+    if let Some(v) = opts.allow_construct {
+        core_opts.allow_construct = v;
+    }
+    if let Some(v) = opts.allow_describe {
+        core_opts.allow_describe = v;
+    }
+    if let Some(v) = opts.allow_unbounded_paths {
+        core_opts.allow_unbounded_paths = v;
+    }
+    if let Some(graphs) = opts.allowed_graphs {
+        core_opts.allowed_graphs = Some(graphs);
+    }
+    if let Some(from_graphs) = opts.default_from_graphs {
+        core_opts.default_from_graphs = Some(from_graphs);
+    }
+    if let Some(max_tp) = opts.max_triple_patterns {
+        core_opts.max_triple_patterns = if max_tp == 0 {
+            None
+        } else {
+            Some(max_tp as usize)
+        };
+    }
+    if let Some(max_lim) = opts.max_limit {
+        core_opts.max_limit = if max_lim == 0 {
+            None
+        } else {
+            Some(max_lim as usize)
+        };
+    }
+    if let Some(max_off) = opts.max_offset {
+        core_opts.max_offset = if max_off == 0 {
+            None
+        } else {
+            Some(max_off as usize)
+        };
+    }
+    if let Some(max_len) = opts.max_length {
+        core_opts.max_length = if max_len == 0 {
+            None
+        } else {
+            Some(max_len as usize)
+        };
+    }
+
+    let res = core_validate_and_rewrite_readonly_sparql(&sparql, &core_opts);
+    SparqlRewriteResultJs {
+        valid: res.allowed,
+        allowed: res.allowed,
+        query_kind: res.query_kind.map(|k| sparql_kind_label(k).to_string()),
+        reason: res.reason,
+        error_code: res.error_code,
+        rewritten_sparql: res.rewritten_sparql,
+        has_limit: res.has_limit,
+        original_limit: res.original_limit.and_then(|v| u32::try_from(v).ok()),
+        applied_limit: res.applied_limit.and_then(|v| u32::try_from(v).ok()),
+        triple_pattern_count: u32::try_from(res.triple_pattern_count).unwrap_or(u32::MAX),
+        has_service_clause: res.has_service_clause,
+    }
+}
+
+/// A single RDF term returned by [`parse_rdf_quads`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct RdfTermJs {
+    /// `"NamedNode"`, `"BlankNode"`, or `"Literal"`.
+    pub term_type: String,
+    /// IRI string, blank node identifier, or literal lexical value.
+    pub value: String,
+    /// Optional BCP-47 language tag (for language-tagged literals).
+    pub language: Option<String>,
+    /// Optional datatype IRI (for literals).
+    pub datatype: Option<String>,
+}
+
+/// A single RDF quad/triple returned by [`parse_rdf_quads`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct RdfQuadJs {
+    /// Subject term.
+    pub subject: RdfTermJs,
+    /// Predicate term.
+    pub predicate: RdfTermJs,
+    /// Object term.
+    pub object: RdfTermJs,
+    /// Optional named graph term.
+    pub graph: Option<RdfTermJs>,
+}
+
+/// Result returned by [`parse_rdf_quads`].
+#[napi(object)]
+#[derive(Debug)]
+pub struct RdfParseResultJs {
+    /// Deduplicated, deterministically sorted RDF quads.
+    pub quads: Vec<RdfQuadJs>,
+    /// Namespace prefix map extracted from the input merged with default prefixes.
+    pub prefixes: HashMap<String, String>,
+}
+
+/// Result returned by [`convert_rdf_format`].
+#[napi(object)]
+#[derive(Debug)]
+pub struct RdfConvertResultJs {
+    /// Serialized RDF document in the target format.
+    pub output: String,
+    /// Number of deduplicated quads serialized.
+    pub quad_count: u32,
+    /// Effective namespace prefix map used during serialization.
+    pub prefixes: HashMap<String, String>,
+}
+
+fn map_rdf_term(t: sap_cap_guardrails::RdfTerm) -> RdfTermJs {
+    RdfTermJs {
+        term_type: t.term_type,
+        value: t.value,
+        language: t.language,
+        datatype: t.datatype,
+    }
+}
+
+/// Parse an RDF document (`'ttl'`, `'nt'`, `'jsonld'`, or `'owl'`) into deduplicated quads
+/// and namespace prefixes (XXE-proof, pure-Rust).
+#[napi]
+pub fn parse_rdf_quads(input: String, format: String) -> NapiResult<RdfParseResultJs> {
+    let res = core_parse_rdf_quads(&input, &format).map_err(NapiError::from_reason)?;
+    Ok(RdfParseResultJs {
+        quads: res
+            .quads
+            .into_iter()
+            .map(|q| RdfQuadJs {
+                subject: map_rdf_term(q.subject),
+                predicate: map_rdf_term(q.predicate),
+                object: map_rdf_term(q.object),
+                graph: q.graph.map(map_rdf_term),
+            })
+            .collect(),
+        prefixes: res.prefixes.into_iter().collect(),
+    })
+}
+
+/// Convert an RDF document between `'ttl'`, `'nt'`, `'jsonld'`, and `'owl'` (RDF/XML).
+#[napi]
+pub fn convert_rdf_format(
+    input: String,
+    from_format: String,
+    to_format: String,
+    prefixes: Option<HashMap<String, String>>,
+) -> NapiResult<RdfConvertResultJs> {
+    let btree_prefixes: Option<BTreeMap<String, String>> =
+        prefixes.map(|m| m.into_iter().collect());
+    let res = core_convert_rdf_format(&input, &from_format, &to_format, btree_prefixes.as_ref())
+        .map_err(NapiError::from_reason)?;
+    Ok(RdfConvertResultJs {
+        output: res.output,
+        quad_count: u32::try_from(res.quad_count).unwrap_or(u32::MAX),
+        prefixes: res.prefixes.into_iter().collect(),
+    })
+}
+
+/// Parsed RSS `<item>` record returned by [`parse_rss_xml`].
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct RssItemJs {
+    /// Required item title.
+    pub title: String,
+    /// Required item link URL.
+    pub link: String,
+    /// UTC ISO-8601 publication timestamp parsed from `<pubDate>`, if valid.
+    pub published_at: Option<String>,
+    /// Optional item description.
+    pub description: Option<String>,
+    /// Optional author (`<dc:creator>` wins over `<author>`).
+    pub author: Option<String>,
+    /// Lowercased item `<language>`, falling back to channel-level `<language>`.
+    pub language: Option<String>,
+    /// Optional `<guid>` identifier.
+    pub guid: Option<String>,
+    /// Zero or more `<category>` tags.
+    pub categories: Vec<String>,
+}
+
+/// Stream-parse RSS 2.0 `<item>` blocks via `quick-xml` (zero regex backtracking).
+#[napi]
+pub fn parse_rss_xml(xml: String) -> Vec<RssItemJs> {
+    core_parse_rss_xml(&xml)
+        .into_iter()
+        .map(|item| RssItemJs {
+            title: item.title,
+            link: item.link,
+            published_at: item.published_at,
+            description: item.description,
+            author: item.author,
+            language: item.language,
+            guid: item.guid,
+            categories: item.categories,
+        })
+        .collect()
+}
+
+/// Options for [`sanitize_tutorial_html`].
+#[napi(object)]
+#[derive(Debug, Default)]
+pub struct SanitizeHtmlOptionsJs {
+    /// Permit raster `data:image/(png|jpeg|gif|webp)` URLs on `<img src>` (default: `false`).
+    pub allow_data_urls: Option<bool>,
+    /// Optional override for allowlisted HTTPS iframe hostnames.
+    pub allowed_iframe_hostnames: Option<Vec<String>>,
+    /// Rewrite allowlisted `<iframe src="...">` to `data-src="..."` + `class="lazy-embed"` (default: `false`).
+    pub lazy_embed_iframes: Option<bool>,
+}
+
+/// Sanitize tutorial HTML/Markdown fragment via HTML5 allowlist parser (`ammonia`/`html5ever`).
+#[napi]
+pub fn sanitize_tutorial_html(html: String, options: Option<SanitizeHtmlOptionsJs>) -> String {
+    let opts = options.unwrap_or_default();
+    let core_opts = SanitizeHtmlOptions {
+        allow_data_urls: opts.allow_data_urls.unwrap_or(false),
+        allowed_iframe_hostnames: opts.allowed_iframe_hostnames,
+        lazy_embed_iframes: opts.lazy_embed_iframes.unwrap_or(false),
+    };
+    core_sanitize_tutorial_html(&html, &core_opts)
+}
+
+/// Strip dangerous subtrees (`<script>`, `<style>`, `<iframe>`, `<svg>`, `<math>`, etc.) and
+/// all HTML tags via HTML5 parser, remove ASCII control chars, and encode residual angle brackets.
+#[napi]
+pub fn strip_html_to_text(input: String) -> String {
+    core_strip_html_to_text(&input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,5 +1247,81 @@ mod tests {
         assert_eq!(explore.nodes[0].label, "CAP 1");
         assert_eq!(explore.edges.len(), 1);
         assert_eq!(explore.edges[0].p, "teaches");
+    }
+
+    #[test]
+    fn rewrite_and_parser_bridges_round_trip() {
+        // SQL rewriter bridge
+        let mut allowed_cols = HashMap::new();
+        allowed_cols.insert("Tutorials".to_string(), vec!["slug".to_string()]);
+        let sql_res = validate_and_rewrite_select_sql(
+            "SELECT slug FROM Tutorials LIMIT 999".into(),
+            Some(SqlRewriteOptionsJs {
+                allowed_tables: Some(vec!["Tutorials".into()]),
+                allowed_columns: Some(allowed_cols),
+                max_limit: Some(50),
+                ..SqlRewriteOptionsJs::default()
+            }),
+        );
+        assert!(sql_res.valid);
+        assert_eq!(sql_res.applied_limit, Some(50));
+        assert!(
+            sql_res
+                .canonical_sql
+                .as_deref()
+                .is_some_and(|s| s.contains("LIMIT 50"))
+        );
+
+        let sql_reg =
+            validate_and_rewrite_select_sql("SELECT SYSTEM_USER FROM Tutorials".into(), None);
+        assert!(!sql_reg.valid);
+
+        // SPARQL rewriter bridge
+        let g = "https://developers.sap.com/kg/ontology/core".to_string();
+        let sparql_res = validate_and_rewrite_readonly_sparql(
+            "SELECT ?s WHERE { ?s <http://example.org/p> ?o }".into(),
+            Some(SparqlRewriteOptionsJs {
+                allowed_graphs: Some(vec![g.clone()]),
+                default_from_graphs: Some(vec![g.clone()]),
+                max_limit: Some(25),
+                ..SparqlRewriteOptionsJs::default()
+            }),
+        );
+        assert!(sparql_res.valid);
+        assert_eq!(sparql_res.applied_limit, Some(25));
+        assert!(
+            sparql_res
+                .rewritten_sparql
+                .as_deref()
+                .is_some_and(|s| s.contains(&format!("FROM <{g}>")) && s.contains("LIMIT 25"))
+        );
+
+        // RDF bridge
+        let ttl = "@prefix ex: <https://example.org/> .\nex:a ex:b \"hello\"@en .";
+        let parsed = parse_rdf_quads(ttl.into(), "ttl".into()).expect("parse ttl");
+        assert_eq!(parsed.quads.len(), 1);
+        let conv = convert_rdf_format(ttl.into(), "ttl".into(), "jsonld".into(), None)
+            .expect("convert ttl->jsonld");
+        assert_eq!(conv.quad_count, 1);
+        assert!(conv.output.contains("\"@graph\""));
+
+        // RSS bridge
+        let rss = r#"<rss><channel><language>en</language><item><title>Hi</title><link>https://example.org/1</link><category>CAP</category></item></channel></rss>"#;
+        let items = parse_rss_xml(rss.into());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].language.as_deref(), Some("en"));
+        assert_eq!(items[0].categories, vec!["CAP"]);
+
+        // HTML sanitizer & plain-text stripper bridges
+        let clean_html = sanitize_tutorial_html(
+            "<p>Ok</p><script>alert(1)</script>{{< tut-ui \"Go\" >}}".into(),
+            None,
+        );
+        assert!(clean_html.contains("<p>Ok</p>"));
+        assert!(!clean_html.contains("alert(1)"));
+        assert!(clean_html.contains(r#"{{< tut-ui "Go" >}}"#));
+
+        let plain = strip_html_to_text("<b>Hello</b><script>bad()</script>".into());
+        assert_eq!(plain, "Hello");
     }
 }

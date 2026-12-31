@@ -88,9 +88,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 fast_image_resize = { version = "6", features = ["image"] }
 webp = "0.3"
 
-# SQL & SPARQL AST guards (Phase 3b)
+# SQL & SPARQL AST guards, RDF/XML/RSS/HTML5 parsers (Phase 3b)
 sqlparser = "0.64"
 spargebra = "0.4"
+oxrdf = "0.3"
+oxttl = "0.2"
+oxrdfxml = "0.2"
+quick-xml = "0.42"
+ammonia = "4"
 
 # Node.js N-API native addon bridge (Phase 3b)
 napi = { version = "3", default-features = false, features = ["napi8"] }
